@@ -22,6 +22,22 @@ const MachineSchema = new mongoose.Schema({
         required: [true, 'Production section is required'],
         trim: true
     },
+    productionStages: {
+        type: [{
+            type: String,
+            enum: [
+                'TAPE_EXTRUSION',
+                'CIRCULAR_WEAVING',
+                'EXTRUSION_LAMINATION',
+                'FLEXO_PRINTING',
+                'CUTTING_SEWING',
+                'STITCHING',
+                'HANDLE_ATTACHMENT',
+                'BALING_PACKING'
+            ]
+        }],
+        default: []
+    },
     plantLocation: {
         type: String,
         trim: true,

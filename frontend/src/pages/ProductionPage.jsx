@@ -5,7 +5,8 @@ import ProductionStageMonitor from '../components/production/ProductionStageMoni
 import PendingProductionTab from '../components/production/PendingProductionTab';
 import CreateWorkOrderModal from '../components/production/CreateWorkOrderModal';
 import DetailViewModal from '../components/shared/DetailViewModal';
-import { Layers, Activity, FileText, Plus, Eye, Pencil, AlertTriangle, ClipboardList, Link2 } from 'lucide-react';
+import FullTitleCell from '../components/shared/FullTitleCell';
+import { Layers, Activity, FileText, Plus, AlertTriangle, ClipboardList, Link2 } from 'lucide-react';
 import axiosInstance from '../api/axiosInstance';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '../store/authStore';
@@ -59,7 +60,35 @@ export default function ProductionPage() {
     const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
     const [editOrderRecord, setEditOrderRecord] = useState(null);
     const [viewOrderRecord, setViewOrderRecord] = useState(null);
+    const [returnToViewOrder, setReturnToViewOrder] = useState(null);
     const [refreshKey, setRefreshKey] = useState(0);
+
+    const canEditWorkOrder = (wo) => {
+        if (!wo) return false;
+        const appStatus = wo.approvalStatus || 'APPROVED';
+        const isApproved = appStatus === 'APPROVED';
+        const isCreator = wo.createdBy && String(wo.createdBy?._id || wo.createdBy) === String(user?._id);
+        return isAdmin || (!isApproved && isCreator);
+    };
+
+    const handleEditWoFromView = async (wo) => {
+        if (!wo || !canEditWorkOrder(wo)) return;
+        setViewOrderRecord(null);
+        setReturnToViewOrder(wo);
+        let freshWo = wo;
+        if (wo._id) {
+            try {
+                const res = await axiosInstance.get(`/work-orders/${wo._id}`);
+                if (res.data?.success && res.data?.data) {
+                    freshWo = res.data.data;
+                    setReturnToViewOrder(freshWo);
+                }
+            } catch {
+                // Keep wo
+            }
+        }
+        setEditOrderRecord(freshWo);
+    };
 
     const [cancelModalOpen, setCancelModalOpen] = useState(false);
     const [woToCancel, setWoToCancel] = useState(null);
@@ -158,13 +187,14 @@ export default function ProductionPage() {
             label: 'Active Work Orders',
             icon: Layers,
             resourcePath: '/work-orders',
+            onView: (row) => setViewOrderRecord(row),
             exportMapper: (data) => data.map(row => {
                 const u = row.unit || row.jobOrderDetails?.totalOrderQuantityUnit || 'Bags';
                 return {
                     'WORK ORDER #': row.workOrderNumber || row.code || '',
                     'SO NUMBER': row.salesOrderNumber || 'Unlinked',
                     'CUSTOMER / CLIENT': row.customer?.companyName || row.customerName || '',
-                    'WORK TITLE': row.finishedGood?.productName || row.workTitle || '',
+                    'WORK TITLE': row.finishedGood?.name || row.jobSpec?.product?.name || row.description || row.workTitle || '',
                     'TARGET QTY': `${Number(row.targetQuantity || 0).toLocaleString('en-IN')} ${u}`,
                     'COMPLETED QTY': `${Number(row.completedQuantity || 0).toLocaleString('en-IN')} ${u}`,
                     'STAGE PROGRESS': row.currentStage || '',
@@ -182,6 +212,8 @@ export default function ProductionPage() {
                 {
                     header: 'SO NUMBER',
                     accessor: 'salesOrderNumber',
+                    sticky: 'left',
+                    alignTop: true,
                     exportValue: (row) => row.salesOrderNumber || 'Unlinked',
                     render: (row) => {
                         if (row.salesOrderNumber) {
@@ -214,19 +246,39 @@ export default function ProductionPage() {
                 },
                 {
                     header: 'CUSTOMER / CLIENT',
+                    allowWrap: true,
+                    alignTop: true,
                     exportValue: (row) => row.customer?.companyName || row.customer?.name || row.customerName || '',
-                    render: (row) => row.customer?.companyName || row.customer?.name || '-'
+                    render: (row) => (
+                        <div className="min-w-[140px] max-w-[220px] whitespace-normal break-words leading-snug">
+                            {row.customer?.companyName || row.customer?.name || '-'}
+                        </div>
+                    )
                 },
                 {
                     header: 'WORK TITLE',
                     title: 'WORK TITLE',
-                    exportValue: (row) => row.description || row.remarks || row.jobOrderDetails?.description || row.finishedGood?.name || row.workTitle || '',
+                    allowWrap: true,
+                    alignTop: true,
+                    exportValue: (row) => row.finishedGood?.name || row.jobSpec?.product?.name || row.description || row.remarks || row.workTitle || '',
                     render: (row) => {
-                        const desc = row.description || row.remarks || row.jobOrderDetails?.description || row.finishedGood?.name || '-';
+                        const fgName = row.finishedGood?.name || row.jobSpec?.product?.name || row.description || '-';
+                        const spec = row.jobSpec;
+                        const cat = spec?.printing?.category || row.jobOrderDetails?.productCategory || '';
+                        const sides = spec?.printing?.printSidesLabel || '';
+                        const lam = spec?.fabric?.lamination || row.jobOrderDetails?.fabricLaminationType || '';
+                        const col = spec?.fabric?.baseColour || row.jobOrderDetails?.materialColour || '';
+                        const secondLineParts = [
+                            cat === 'Plain' ? 'Plain (No Print)' : (sides ? `Print: ${sides}` : (cat || null)),
+                            lam || null,
+                            col || null
+                        ].filter(Boolean);
                         return (
-                            <div className="text-xs text-gray-800 whitespace-normal break-words line-clamp-3 min-w-[250px]" title={desc}>
-                                {desc}
-                            </div>
+                            <FullTitleCell
+                                code={row.finishedGood?.code || ''}
+                                title={fgName}
+                                subtitle={secondLineParts.join(' | ')}
+                            />
                         );
                     }
                 },
@@ -238,7 +290,7 @@ export default function ProductionPage() {
                         const bags = Number(row.targetPcs ?? row.targetQuantity ?? 0);
                         const kg = Number(row.targetKg || 0);
                         return (
-                            <div className="font-mono leading-tight">
+                            <div className="font-mono tabular-nums leading-tight">
                                 <span className="font-bold text-text-main">
                                     {bags.toLocaleString('en-IN')} <span className="text-[10px] text-text-muted font-normal">Bags</span>
                                 </span>
@@ -260,7 +312,7 @@ export default function ProductionPage() {
                         const balBags = Number(row.balancePcs ?? row.balanceQuantity ?? 0);
                         const balKg = Number(row.balanceKg || 0);
                         return (
-                            <div className="space-y-1">
+                            <div className="space-y-1 tabular-nums">
                                 <span className="font-extrabold text-text-main font-mono block">
                                     {compBags.toLocaleString('en-IN')} <span className="text-[10px] text-text-muted font-normal">Bags</span>
                                     <span className="text-[10px] text-text-muted font-normal"> / {compKg.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} Kg</span>
@@ -386,7 +438,7 @@ export default function ProductionPage() {
                                     : 'Pending Approval';
 
                         return (
-                            <div className="space-y-1">
+                            <div className="space-y-1 tabular-nums">
                                 <div className="flex flex-wrap items-center gap-1">
                                     <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider inline-block ${badgeStyle}`}>
                                         {label}
@@ -406,36 +458,14 @@ export default function ProductionPage() {
                 },
                 {
                     header: 'ACTIONS',
+                    sticky: 'right',
+                    alignTop: true,
                     render: (row) => {
                         const appStatus = row.approvalStatus || 'APPROVED';
                         const isApproved = appStatus === 'APPROVED';
-                        const isCreator = row.createdBy && String(row.createdBy?._id || row.createdBy) === String(user?._id);
-                        const canEditRow = isAdmin || (!isApproved && isCreator);
 
                         return (
                             <div className="flex items-center gap-1.5">
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        setViewOrderRecord(row);
-                                    }}
-                                    className="text-gray-500 hover:text-blue-600 mr-2 cursor-pointer"
-                                    title="View Details"
-                                >
-                                    <Eye size={14} />
-                                </button>
-                                {canEditRow && (
-                                    <button
-                                        type="button"
-                                        onClick={() => {
-                                            setEditOrderRecord(row);
-                                        }}
-                                        className="text-gray-500 hover:text-blue-600 mr-2 cursor-pointer"
-                                        title={appStatus === 'REJECTED' ? 'Edit & Resubmit Work Order' : 'Edit Work Order'}
-                                    >
-                                        <Pencil size={14} />
-                                    </button>
-                                )}
                                 <button
                                     type="button"
                                     disabled={!isApproved}
@@ -551,11 +581,27 @@ export default function ProductionPage() {
                     setIsCreateModalOpen(false);
                     setEditOrderRecord(null);
                     setInitialSoLine(null);
+                    if (returnToViewOrder) {
+                        setViewOrderRecord(returnToViewOrder);
+                        setReturnToViewOrder(null);
+                    }
                 }}
-                onSuccess={() => {
+                onSuccess={async () => {
                     setRefreshKey((prev) => prev + 1);
+                    const targetId = returnToViewOrder?._id;
                     setEditOrderRecord(null);
                     setInitialSoLine(null);
+                    if (targetId) {
+                        setReturnToViewOrder(null);
+                        try {
+                            const res = await axiosInstance.get(`/work-orders/${targetId}`);
+                            if (res.data?.success && res.data?.data) {
+                                setViewOrderRecord(res.data.data);
+                            }
+                        } catch {
+                            // Ignore if refresh fetch fails
+                        }
+                    }
                 }}
             />
 
@@ -565,6 +611,8 @@ export default function ProductionPage() {
                 record={viewOrderRecord}
                 tabKey="work-orders"
                 tabLabel="Work Order"
+                canEdit={canEditWorkOrder(viewOrderRecord)}
+                onEdit={canEditWorkOrder(viewOrderRecord) ? handleEditWoFromView : null}
             />
 
             {/* Custom Cancel Confirmation Modal */}

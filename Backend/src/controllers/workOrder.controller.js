@@ -3,6 +3,7 @@ const WorkOrder = require('../models/workOrder.model');
 const BOM = require('../models/bom.model');
 const Customer = require('../models/customer.model');
 const FinishedGood = require('../models/finishedGood.model');
+const RawMaterial = require('../models/rawMaterial.model');
 const Machine = require('../models/machine.model');
 const Tenant = require('../models/tenant.model');
 const SalesOrder = require('../models/salesOrder.model');
@@ -23,6 +24,28 @@ const {
 } = require('./productionLog.controller');
 const { resolveBagWeightSpec } = require('../utils/bagWeightHelper');
 const { createWorkOrderApprovalRequest } = require('../services/approval.service');
+const {
+    ALL_STAGE_NAMES,
+    STAGE_DISPLAY_NAMES,
+    buildWorkOrderStages
+} = require('../utils/stageRoutingHelper');
+const {
+    formatGsmClean,
+    normalizeInkColourName,
+    extractSideColourLists,
+    resolveFgPrintDefaults,
+    buildWorkOrderDescription
+} = require('../utils/workOrderDescriptionHelper');
+const { extractId, computeRollStockStatus } = require('../utils/rollStockHelper');
+const {
+    isRegisterTrackedRollEntry,
+    createWoIssueMovementsCore,
+    getWorkOrderReconciliationSummary,
+    saveWoRollReconciliation,
+    editOrVoidRollMovement,
+    getWorkOrderMaterialTraceability,
+    getSingleRollLifecycle
+} = require('../services/rollMovement.service');
 
 const computeWoTargetMetrics = (targetQtyPcs, fgDoc, bomDoc = null) => {
     const targetPcs = Math.max(0, Number(targetQtyPcs || 0));
@@ -72,19 +95,322 @@ const enrichWorkOrderWithUnits = (woDoc, bomByFgId = null) => {
     woObj.balanceKg = balanceKg;
     woObj.avgBagWeightGrams = spec?.weightGrams || null;
     woObj.avgBagWeightKg = spec?.weightKg || null;
+
+    const stagesArr = Array.isArray(woObj.stages) ? woObj.stages : [];
+    const firstActiveOrPending = stagesArr.find((s) => s.status !== 'SKIPPED');
+    const resolvedStartStage = woObj.startStage || firstActiveOrPending?.stageName || 'FLEXO_PRINTING';
+    const startIdx = ALL_STAGE_NAMES.indexOf(resolvedStartStage);
+    const derivedSkipped = stagesArr
+        .filter((s) => {
+            const idx = ALL_STAGE_NAMES.indexOf(s.stageName);
+            return s.status === 'SKIPPED' && idx > startIdx;
+        })
+        .map((s) => s.stageName);
+    woObj.startStage = resolvedStartStage;
+    woObj.skippedStages = Array.isArray(woObj.skippedStages) && woObj.skippedStages.length > 0
+        ? woObj.skippedStages
+        : derivedSkipped;
+    woObj.hasLoggedProduction = Number(woObj.completedQuantity || 0) > 0
+        || stagesArr.some((s) => Number(s.completedQuantity || s.goodOutputQty || 0) > 0);
+    if ((!Array.isArray(woObj.materials) || woObj.materials.length === 0) && bomDoc && Array.isArray(bomDoc.items)) {
+        woObj.materials = bomDoc.items.map((it, idx) => ({
+            rawMaterial: it.rawMaterial?._id || it.rawMaterial,
+            role: idx === 0 ? 'PRIMARY_FABRIC' : 'ADDITIONAL',
+            qtyPerBag: Number(it.quantityPerUnit || 0),
+            requiredQty: Number((Number(it.quantityPerUnit || 0) * targetPcs).toFixed(3)),
+            source: 'BOM',
+            bomRawMaterial: null,
+            note: ''
+        }));
+    }
+    if (!woObj.jobSpec) {
+        const custObj = woObj.customer && typeof woObj.customer === 'object' ? woObj.customer : null;
+        woObj.jobSpec = buildWorkOrderJobSpec({
+            fgDoc: fgObj,
+            customerDoc: custObj,
+            targetQty: targetPcs,
+            targetKg,
+            priority: woObj.priority,
+            salesOrderNumber: woObj.salesOrderNumber,
+            jobOrderDetails: woObj.jobOrderDetails,
+            inksInput: woObj.inks,
+            inkDetailsInput: woObj.inkDetails,
+            expectedDeliveryDate: woObj.jobOrderDetails?.expectedDeliveryDate,
+            orderConfirmed: woObj.jobOrderDetails?.orderConfirmed
+        });
+    }
+    if (!woObj.printInstructions) {
+        woObj.printInstructions = {
+            matter: '',
+            layoutSide: '',
+            layoutNote: '',
+            artworkRef: '',
+            artworkVersion: '',
+            frontShadeRef: '',
+            backShadeRef: '',
+            approvalStatus: 'Pending',
+            approvedBy: '',
+            approvalDate: null
+        };
+    }
+    if (!woObj.packingInstructions) {
+        woObj.packingInstructions = {
+            piecesPerBundle: null,
+            bundlesPerBale: null,
+            labelMarkingText: '',
+            specialInstructions: ''
+        };
+    }
+    if (!Array.isArray(woObj.artworkFiles)) {
+        woObj.artworkFiles = [];
+    }
     return woObj;
 };
 
-const ALL_8_STAGES = [
-    'TAPE_EXTRUSION',
-    'CIRCULAR_WEAVING',
-    'EXTRUSION_LAMINATION',
-    'FLEXO_PRINTING',
-    'CUTTING_SEWING',
-    'STITCHING',
-    'HANDLE_ATTACHMENT',
-    'BALING_PACKING'
-];
+const resolveAndValidateWoMaterials = async ({
+    tenantId,
+    rawMaterialsInput,
+    activeBom,
+    targetQty
+}) => {
+    const numTarget = Math.max(0, Number(targetQty || 0));
+    if (!Array.isArray(rawMaterialsInput) || rawMaterialsInput.length === 0) {
+        const bomItems = Array.isArray(activeBom?.items) ? activeBom.items : [];
+        return {
+            materials: bomItems.map((it, idx) => {
+                const qtyPerBag = Math.max(0, Number(it.quantityPerUnit || 0));
+                return {
+                    rawMaterial: it.rawMaterial?._id || it.rawMaterial,
+                    role: idx === 0 ? 'PRIMARY_FABRIC' : 'ADDITIONAL',
+                    qtyPerBag,
+                    requiredQty: Number((qtyPerBag * numTarget).toFixed(3)),
+                    source: 'BOM',
+                    bomRawMaterial: null,
+                    note: ''
+                };
+            })
+        };
+    }
+
+    const seenIds = new Set();
+    let primaryCount = 0;
+    const cleaned = [];
+
+    for (const row of rawMaterialsInput) {
+        const rmId = row?.rawMaterial ? String(row.rawMaterial?._id || row.rawMaterial).trim() : '';
+        if (!rmId || !mongoose.Types.ObjectId.isValid(rmId)) {
+            return { error: 'Each Work Order material must reference a valid active Raw Material.' };
+        }
+        if (seenIds.has(rmId)) {
+            return { error: 'Duplicate Raw Materials are not allowed in Work Order materials.' };
+        }
+        seenIds.add(rmId);
+
+        const role = row.role === 'PRIMARY_FABRIC' ? 'PRIMARY_FABRIC' : 'ADDITIONAL';
+        if (role === 'PRIMARY_FABRIC') primaryCount += 1;
+
+        const qtyPerBag = Number(row.qtyPerBag ?? row.quantityPerUnit ?? 0);
+        if (isNaN(qtyPerBag) || qtyPerBag < 0) {
+            return { error: 'Quantity per bag cannot be negative.' };
+        }
+
+        const bomRmId = row.bomRawMaterial && mongoose.Types.ObjectId.isValid(String(row.bomRawMaterial))
+            ? row.bomRawMaterial
+            : null;
+
+        cleaned.push({
+            rawMaterial: rmId,
+            role,
+            qtyPerBag,
+            requiredQty: Number((qtyPerBag * numTarget).toFixed(3)),
+            source: row.source === 'MANUAL' ? 'MANUAL' : 'BOM',
+            bomRawMaterial: bomRmId,
+            note: row.note ? String(row.note).trim() : ''
+        });
+    }
+
+    if (primaryCount > 1) {
+        return { error: 'Only one Primary Fabric raw material is allowed per Work Order.' };
+    }
+    if (primaryCount === 0 && cleaned.length > 0) {
+        return { error: 'A Primary Fabric raw material is required.' };
+    }
+
+    const foundRMs = await RawMaterial.find({
+        _id: { $in: Array.from(seenIds) },
+        tenant: tenantId,
+        isActive: { $ne: false }
+    }).select('_id').lean();
+    if (foundRMs.length !== seenIds.size) {
+        return { error: 'One or more selected Raw Materials are inactive or do not belong to your organization.' };
+    }
+
+    return { materials: cleaned };
+};
+
+const buildWorkOrderJobSpec = ({
+    fgDoc = null,
+    customerDoc = null,
+    targetQty = 0,
+    targetKg = 0,
+    priority = 'MEDIUM',
+    salesOrderNumber = '',
+    jobOrderDetails = {},
+    inksInput = [],
+    inkDetailsInput = [],
+    expectedDeliveryDate = null,
+    orderConfirmed = false
+} = {}) => {
+    const jod = jobOrderDetails || {};
+    const dim = fgDoc?.dimensions;
+    const fgSize = dim?.width && dim?.length ? `${dim.width}x${dim.length}${dim.unit || 'cm'}` : '';
+    const fgGsm = fgDoc?.fabricGSM ?? fgDoc?.gsm ?? fgDoc?.fabricGsm ?? null;
+    const cat = jod.productCategory || 'Print';
+    const rawSides = cat === 'Plain' ? 'NONE' : (jod.printSides || jod.printSpec?.printSides || 'BOTH');
+    const sidesLabel = rawSides === 'BOTH'
+        ? 'Front and Back'
+        : rawSides === 'FRONT_ONLY'
+            ? 'Front only'
+            : rawSides === 'BACK_ONLY'
+                ? 'Back only'
+                : 'None';
+
+    const frontCount = cat === 'Plain' ? 0 : Number(jod.frontColours ?? jod.printSpec?.frontColours ?? 0);
+    const backCount = cat === 'Plain' ? 0 : Number(jod.backColours ?? jod.printSpec?.backColours ?? 0);
+
+    const normalizedInks = Array.isArray(inkDetailsInput) && inkDetailsInput.length > 0
+        ? inkDetailsInput
+            .map((i) => {
+                const colName = normalizeInkColourName(i);
+                if (!colName) return null;
+                const rawSide = String(i?.side || '').toUpperCase();
+                return {
+                    name: colName,
+                    side: ['FRONT', 'BACK', 'BOTH'].includes(rawSide) ? rawSide : ''
+                };
+            })
+            .filter(Boolean)
+        : (Array.isArray(inksInput)
+            ? inksInput
+                .map((i) => {
+                    const colName = normalizeInkColourName(i);
+                    return colName ? { name: colName, side: 'BOTH' } : null;
+                })
+                .filter(Boolean)
+            : []);
+
+    const { frontInks: frontInkNames, backInks: backInkNames } = extractSideColourLists(normalizedInks);
+
+    const fSizeW = jod.fabricSizeInInch?.width;
+    const fSizeL = jod.fabricSizeInInch?.length;
+    const fgDefaults = resolveFgPrintDefaults(fgDoc);
+    const differsFromFg = Boolean(
+        fgDoc && (
+            cat !== fgDefaults.category ||
+            rawSides !== fgDefaults.printSides ||
+            (cat !== 'Plain' && (frontCount !== fgDefaults.frontColours || backCount !== fgDefaults.backColours))
+        )
+    );
+
+    return {
+        product: {
+            code: fgDoc?.code || '',
+            name: fgDoc?.name || '',
+            bagType: typeof fgDoc?.category === 'object' ? (fgDoc.category?.name || '') : (fgDoc?.bagType || ''),
+            shape: fgDoc?.bagShape || '',
+            size: fgSize,
+            gsm: formatGsmClean(fgGsm),
+            capacity: fgDoc?.capacity ? `${fgDoc.capacity} Kg` : ''
+        },
+        fabric: {
+            quality: jod.materialQualityFabric || fgDoc?.materialQualityFabric || '',
+            lamination: jod.fabricLaminationType || fgDoc?.fabricLaminationType || fgDoc?.laminationType || '',
+            baseColour: jod.materialColour || fgDoc?.materialColour || '',
+            gsm: formatGsmClean(jod.fabricGrammage || fgGsm),
+            fabricSize: (fSizeW && fSizeL) ? `${fSizeW} x ${fSizeL} inch` : ''
+        },
+        printing: {
+            category: cat,
+            printSides: rawSides,
+            printSidesLabel: sidesLabel,
+            frontColoursCount: frontCount,
+            frontColourNames: frontInkNames,
+            backColoursCount: backCount,
+            backColourNames: backInkNames,
+            method: cat === 'Plain' ? '' : 'Flexo',
+            differsFromFg
+        },
+        order: {
+            customerName: customerDoc?.companyName || customerDoc?.name || '',
+            salesOrderNumber: salesOrderNumber || '',
+            targetBags: Number(targetQty || 0),
+            targetKg: Number(targetKg || 0),
+            priority: priority || 'MEDIUM',
+            expectedDeliveryDate: expectedDeliveryDate || null,
+            orderConfirmed: Boolean(orderConfirmed)
+        }
+    };
+};
+
+const validatePrintAndPackingInstructions = ({ printInstructions, packingInstructions, artworkFiles }) => {
+    const pi = printInstructions && typeof printInstructions === 'object' ? printInstructions : {};
+    const pk = packingInstructions && typeof packingInstructions === 'object' ? packingInstructions : {};
+
+    if (pk.piecesPerBundle !== undefined && pk.piecesPerBundle !== null && pk.piecesPerBundle !== '') {
+        const n = Number(pk.piecesPerBundle);
+        if (isNaN(n) || n <= 0) return { error: 'Pieces per bundle must be a positive number.' };
+    }
+    if (pk.bundlesPerBale !== undefined && pk.bundlesPerBale !== null && pk.bundlesPerBale !== '') {
+        const n = Number(pk.bundlesPerBale);
+        if (isNaN(n) || n <= 0) return { error: 'Bundles per bale must be a positive number.' };
+    }
+
+    const files = Array.isArray(artworkFiles) ? artworkFiles : [];
+    if (files.length > 5) {
+        return { error: 'Maximum 5 artwork files allowed.' };
+    }
+    for (const f of files) {
+        if (!f) continue;
+        const size = Number(f.size || 0);
+        if (size > 10 * 1024 * 1024) {
+            return { error: `Artwork file '${f.name || 'file'}' exceeds the 10 MB limit.` };
+        }
+        const fType = String(f.fileType || '').toLowerCase();
+        const fName = String(f.name || '').toLowerCase();
+        const allowed = fType.includes('pdf') || fType.includes('png') || fType.includes('jpeg') || fType.includes('jpg') || fType.includes('webp')
+            || /\.(pdf|png|jpe?g|webp)$/.test(fName);
+        if (fName && !allowed) {
+            return { error: `Artwork file '${f.name}' must be PDF, PNG, JPG, or WEBP.` };
+        }
+    }
+
+    return {
+        printInstructions: {
+            matter: String(pi.matter || '').trim().slice(0, 2000),
+            layoutSide: ['FRONT', 'BACK', 'BOTH', 'GUSSET'].includes(pi.layoutSide) ? pi.layoutSide : '',
+            layoutNote: String(pi.layoutNote || '').trim().slice(0, 500),
+            artworkRef: String(pi.artworkRef || '').trim().slice(0, 150),
+            artworkVersion: String(pi.artworkVersion || '').trim().slice(0, 50),
+            frontShadeRef: String(pi.frontShadeRef || '').trim().slice(0, 200),
+            backShadeRef: String(pi.backShadeRef || '').trim().slice(0, 200),
+            approvalStatus: pi.approvalStatus === 'Approved by Customer' ? 'Approved by Customer' : 'Pending',
+            approvedBy: String(pi.approvedBy || '').trim().slice(0, 150),
+            approvalDate: pi.approvalDate ? new Date(pi.approvalDate) : null
+        },
+        packingInstructions: {
+            piecesPerBundle: (pk.piecesPerBundle !== undefined && pk.piecesPerBundle !== null && pk.piecesPerBundle !== '') ? Number(pk.piecesPerBundle) : null,
+            bundlesPerBale: (pk.bundlesPerBale !== undefined && pk.bundlesPerBale !== null && pk.bundlesPerBale !== '') ? Number(pk.bundlesPerBale) : null,
+            labelMarkingText: String(pk.labelMarkingText || '').trim().slice(0, 500),
+            specialInstructions: String(pk.specialInstructions || '').trim().slice(0, 2000)
+        },
+        artworkFiles: files.map((f) => ({
+            name: String(f.name || '').trim(),
+            size: Number(f.size || 0),
+            fileType: String(f.fileType || '').trim(),
+            data: f.data || ''
+        }))
+    };
+};
 
 /**
  * Helper function to auto-generate unique WorkOrder number per tenant & year
@@ -256,6 +582,13 @@ const createWorkOrder = async (req, res) => {
             targetQuantity,
             priority,
             assignedMachine,
+            startStage,
+            skippedStages,
+            materials: rawMaterialsInput,
+            inkDetails: rawInkDetails,
+            printInstructions: rawPrintInstructions,
+            packingInstructions: rawPackingInstructions,
+            artworkFiles: rawArtworkFiles,
             salesOrderId,
             salesOrder,
             salesOrderLineId,
@@ -273,6 +606,12 @@ const createWorkOrder = async (req, res) => {
         }
 
         const numTargetQty = Number(targetQuantity);
+        if (!Number.isInteger(numTargetQty)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Target quantity in Bags must be a whole number (integer).'
+            });
+        }
         const requestedSoId = salesOrderId || salesOrder || null;
 
         let linkedSoDoc = null;
@@ -356,60 +695,44 @@ const createWorkOrder = async (req, res) => {
         const tenantDoc = await Tenant.findById(tenantId).lean();
         const isAdminUser = (await isTenantAdmin(req.user)) || checkIsSuperAdmin(req.user);
         const isAutoApproved = tenantDoc?.approvalSettings?.autoApproveWorkOrdersByApprover === true && isAdminUser;
-        const startingStageKey = tenantDoc?.productionSettings?.activeStartingStage || 'FLEXO_PRINTING';
-
-        const ALL_STAGE_NAMES = [
-            'TAPE_EXTRUSION',
-            'CIRCULAR_WEAVING',
-            'EXTRUSION_LAMINATION',
-            'FLEXO_PRINTING',
-            'CUTTING_SEWING',
-            'STITCHING',
-            'HANDLE_ATTACHMENT',
-            'BALING_PACKING'
-        ];
-
-        let startingIndex = ALL_STAGE_NAMES.indexOf(startingStageKey);
-        if (startingIndex === -1) startingIndex = 3; // Default to FLEXO_PRINTING (Index 3, Step 4)
-
-        console.log(`🏭 [WORK ORDER CREATE] Tenant: ${tenantId} | activeStartingStage: ${startingStageKey} | startingIndex: ${startingIndex} (${ALL_STAGE_NAMES[startingIndex]}) | autoApproved: ${isAutoApproved}`);
 
         const workOrderNumber = await generateWorkOrderNumber(tenantId);
         const now = new Date();
 
-        let firstActiveAssigned = false;
-
-        const stages = ALL_STAGE_NAMES.map((stageName, index) => {
-            const sequence = index + 1;
-            if (index < startingIndex) {
-                return {
-                    stageName,
-                    sequence,
-                    status: 'SKIPPED',
-                    goodOutputQty: 0,
-                    rejectedQty: 0
-                };
-            } else if (isAutoApproved && !firstActiveAssigned) {
-                firstActiveAssigned = true;
-                return {
-                    stageName,
-                    sequence,
-                    status: 'ACTIVE',
-                    startedAt: now,
-                    machine: assignedMachine || null,
-                    goodOutputQty: 0,
-                    rejectedQty: 0
-                };
-            } else {
-                return {
-                    stageName,
-                    sequence,
-                    status: 'PENDING',
-                    goodOutputQty: 0,
-                    rejectedQty: 0
-                };
-            }
+        const routingPlan = buildWorkOrderStages({
+            tenantDoc,
+            startStage,
+            skippedStages,
+            assignedMachine: assignedMachine || null,
+            isAutoApproved,
+            now
         });
+        if (routingPlan.error) {
+            return res.status(400).json({
+                success: false,
+                message: routingPlan.error
+            });
+        }
+
+        if (assignedMachine) {
+            const machineDoc = await Machine.findOne({ _id: assignedMachine, tenant: tenantId }).select('name code productionStages').lean();
+            if (!machineDoc) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Assigned Machine not found or does not belong to your organization.'
+                });
+            }
+            if (Array.isArray(machineDoc.productionStages) && machineDoc.productionStages.length > 0 && !machineDoc.productionStages.includes(routingPlan.startStage)) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Selected machine '${machineDoc.name}' is not mapped to start stage '${STAGE_DISPLAY_NAMES[routingPlan.startStage] || routingPlan.startStage}'.`
+                });
+            }
+        }
+
+        const stages = routingPlan.stages;
+
+        console.log(`🏭 [WORK ORDER CREATE] Tenant: ${tenantId} | startStage: ${routingPlan.startStage} | skipped: ${routingPlan.skippedStages.join(',') || 'None'} | autoApproved: ${isAutoApproved}`);
 
         // 5. Setup Mongoose session for atomic WorkOrder creation (+ Stock Consumption only when auto-approved)
         try {
@@ -422,30 +745,46 @@ const createWorkOrder = async (req, res) => {
         const sessionOption = useTransaction ? { session } : {};
         const createdStockTransactions = [];
 
-        // Step A: Consume raw materials ONLY when auto-approved; otherwise deferred until Tenant Admin approval
-        if (isAutoApproved) {
-            for (const item of activeBom.items) {
-                const requiredQty = item.quantityPerUnit * numTargetQty;
-
-                const txnResult = await executeStockTransactionCore({
-                    tenantId,
-                    referenceNumber: workOrderNumber,
-                    itemType: 'RAW_MATERIAL',
-                    item: item.rawMaterial,
-                    transactionType: 'PRODUCTION_CONSUMPTION',
-                    quantity: requiredQty,
-                    notes: `Auto-consumed for WorkOrder ${workOrderNumber}`,
-                    performedBy: req.user._id || req.user.id
-                }, sessionOption);
-
-                createdStockTransactions.push(txnResult.transaction);
-            }
+        const materialsPlan = await resolveAndValidateWoMaterials({
+            tenantId,
+            rawMaterialsInput,
+            activeBom,
+            targetQty: numTargetQty
+        });
+        if (materialsPlan.error) {
+            return res.status(400).json({ success: false, message: materialsPlan.error });
         }
+        const resolvedMaterials = materialsPlan.materials;
+        const primaryMaterialEntry = resolvedMaterials.find((m) => m.role === 'PRIMARY_FABRIC') || resolvedMaterials[0] || null;
+        const primaryRawMaterialId = primaryMaterialEntry?.rawMaterial ? String(primaryMaterialEntry.rawMaterial) : null;
 
         // Step B: Build optional Job Order / Job Card details with full Roll Traceability & FIFO auto-allocation
         const rawJobDetails = incomingJobDetails || {};
-        const incomingDescription = req.body.description || rawJobDetails.description || req.body.remarks || rawJobDetails.remarks || '';
-        const incomingRemarks = req.body.remarks || rawJobDetails.remarks || req.body.description || rawJobDetails.description || '';
+        const rawIncomingDesc = req.body.description || rawJobDetails.description || req.body.remarks || rawJobDetails.remarks || '';
+        const fgDimStr = fgDoc?.dimensions?.width && fgDoc?.dimensions?.length
+            ? `${fgDoc.dimensions.width} x ${fgDoc.dimensions.length} ${fgDoc.dimensions.unit || 'cm'}`
+            : '';
+        const incomingDescription = String(rawIncomingDesc).trim()
+            ? rawIncomingDesc
+            : buildWorkOrderDescription({
+                fgName: fgDoc?.name || fgDoc?.code || '',
+                fgSize: fgDimStr,
+                fgGsm: fgDoc?.fabricGSM ?? fgDoc?.gsm ?? fgDoc?.fabricGsm ?? '',
+                materialQualityFabric: rawJobDetails.materialQualityFabric || fgDoc?.materialQualityFabric || '',
+                fabricLaminationType: rawJobDetails.fabricLaminationType || fgDoc?.fabricLaminationType || fgDoc?.laminationType || '',
+                materialColour: rawJobDetails.materialColour || fgDoc?.materialColour || '',
+                fabricGrammage: rawJobDetails.fabricGrammage || '',
+                fabricWidthInch: rawJobDetails.fabricSizeInInch?.width || '',
+                fabricLengthInch: rawJobDetails.fabricSizeInInch?.length || '',
+                productCategory: rawJobDetails.productCategory || 'Print',
+                printSides: rawJobDetails.printSides || rawJobDetails.printSpec?.printSides || 'BOTH',
+                frontColours: rawJobDetails.frontColours ?? rawJobDetails.printSpec?.frontColours ?? 0,
+                backColours: rawJobDetails.backColours ?? rawJobDetails.printSpec?.backColours ?? 0,
+                inkDetails: rawInkDetails,
+                targetBags: numTargetQty,
+                targetKg: targetMetrics.targetKg
+            });
+        const incomingRemarks = req.body.remarks || rawJobDetails.remarks || incomingDescription || '';
 
         // Fetch all inward GRN rolls for this tenant to cross-reference inward traceability
         const GRN = require('../models/grn.model');
@@ -486,14 +825,49 @@ const createWorkOrder = async (req, res) => {
                     grossWeight: r.grossWeight,
                     netWeight: r.netWeight,
                     totalQuantityKg: r.totalQuantityKg,
-                    totalQuantityPcs: r.totalQuantityPcs
+                    totalQuantityPcs: r.totalQuantityPcs,
+                    isDamaged: Boolean(r.isDamaged || r.status === 'DAMAGED' || r.condition === 'DAMAGED')
                 };
                 grnRollMap[rId] = rollMeta;
                 if (rNum) grnRollMap[rNum] = rollMeta;
             }
         }
 
-        // Fetch active Work Orders to determine currently used meters per roll
+        // Also include manual FabricRoll records in lookup map
+        const FabricRoll = require('../models/fabricRoll.model');
+        const manualRolls = await FabricRoll.find({ tenant: tenantId, isDeleted: { $ne: true }, isActive: { $ne: false } })
+            .populate('rawMaterial', 'name code')
+            .populate('supplier', 'name code')
+            .populate('grn', 'grnNumber')
+            .lean();
+        for (const mr of manualRolls) {
+            if (!mr.rollNo || mr.netWeightKg == null) continue;
+            const rId = String(mr._id);
+            const rNum = String(mr.rollNo || '').trim().toUpperCase();
+            const rollMeta = {
+                rollId: mr._id,
+                sourceType: 'FABRIC_ROLL',
+                rollNumber: mr.rollNo,
+                grnId: mr.grn?._id || mr.grn || null,
+                grnNumber: mr.grn?.grnNumber || mr.grnNumber || '',
+                poNumber: '',
+                supplierName: mr.supplier?.name || '',
+                materialName: mr.rawMaterial?.name || 'Woven Fabric Roll',
+                materialCode: mr.rawMaterial?.code || '',
+                receivedDate: mr.receivedDate || mr.createdAt,
+                fabricLength: Number(mr.lengthM || 0),
+                width: mr.widthIn,
+                grossWeight: mr.grossWeightKg,
+                netWeight: mr.netWeightKg,
+                totalQuantityKg: mr.netWeightKg,
+                totalQuantityPcs: null,
+                isDamaged: mr.status === 'DAMAGED' || mr.status === 'SCRAPPED'
+            };
+            grnRollMap[rId] = rollMeta;
+            if (rNum && !grnRollMap[rNum]) grnRollMap[rNum] = rollMeta;
+        }
+
+        // Fetch active Work Orders to determine currently used meters & weight per roll
         const activeWorkOrders = await WorkOrder.find({
             tenant: tenantId,
             status: { $ne: 'CANCELLED' },
@@ -504,17 +878,22 @@ const createWorkOrder = async (req, res) => {
             .lean();
 
         const consumptionMap = {};
+        const consumptionWeightMap = {};
         for (const wo of activeWorkOrders) {
             const woRolls = wo.jobOrderDetails?.rolls || [];
             for (const r of woRolls) {
                 const consumed = Number(r.consumedLength != null ? r.consumedLength : (r.fabricLength != null ? r.fabricLength : (r.length != null ? r.length : 0))) || 0;
-                if (r.rollId) {
-                    const idKey = String(r.rollId);
+                const consumedWt = Number(r.consumedWeightKg != null ? r.consumedWeightKg : (r.netWeight != null ? r.netWeight : 0)) || 0;
+                const idRef = r.sourceRoll?.id || r.rollId || r._id;
+                if (idRef) {
+                    const idKey = String(idRef);
                     consumptionMap[idKey] = (consumptionMap[idKey] || 0) + consumed;
+                    consumptionWeightMap[idKey] = (consumptionWeightMap[idKey] || 0) + consumedWt;
                 }
                 if (r.rollNumber || r.rollNo) {
                     const numKey = String(r.rollNumber || r.rollNo).trim().toUpperCase();
                     consumptionMap[numKey] = (consumptionMap[numKey] || 0) + consumed;
+                    consumptionWeightMap[numKey] = (consumptionWeightMap[numKey] || 0) + consumedWt;
                 }
             }
         }
@@ -526,47 +905,92 @@ const createWorkOrder = async (req, res) => {
 
         if (rawRollsInput.length > 0) {
             // Case A: User explicitly picked / entered rolls manually
-            finalAllocatedRolls = rawRollsInput.map((r) => {
-                const idKey = r.rollId ? String(r.rollId) : (r._id ? String(r._id) : '');
+            for (const r of rawRollsInput) {
+                const idKey = r.sourceRoll?.id ? String(r.sourceRoll.id) : (r.rollId ? String(r.rollId) : (r._id ? String(r._id) : ''));
                 const numKey = String(r.rollNumber || r.rollNo || '').trim().toUpperCase();
-                const matched = grnRollMap[idKey] || grnRollMap[numKey] || {};
+                const matched = (idKey && grnRollMap[idKey]) || (numKey && grnRollMap[numKey]) || null;
 
-                const originalLength = Number(matched.fabricLength || r.fabricLength || r.length || 0);
-                const rollNetWeight = Number(matched.netWeight || r.netWeight || 0);
-                const rollGrossWeight = Number(matched.grossWeight || r.grossWeight || 0);
-                const previouslyUsed = consumptionMap[idKey] || consumptionMap[numKey] || 0;
-                const remainingMetersBefore = Math.max(0, originalLength - previouslyUsed);
+                const originalLength = Number(matched?.fabricLength || r.fabricLength || r.length || 0);
+                const rollNetWeight = Number(matched?.netWeight || r.netWeight || 0);
+                const rollGrossWeight = Number(matched?.grossWeight || r.grossWeight || 0);
+                const previouslyUsed = (idKey && consumptionMap[idKey]) || (numKey && consumptionMap[numKey]) || 0;
+                const previouslyUsedWt = (idKey && consumptionWeightMap[idKey]) || (numKey && consumptionWeightMap[numKey]) || 0;
 
+                let remainingMetersBefore = Math.max(0, originalLength - previouslyUsed);
+                let remainingWeightBefore = Math.max(0, (rollNetWeight || Number(matched?.totalQuantityKg || 0)) - previouslyUsedWt);
+
+                if (matched) {
+                    const stockInfo = computeRollStockStatus({
+                        originalMeters: matched.fabricLength,
+                        usedMeters: previouslyUsed,
+                        originalWeightKg: matched.netWeight || matched.totalQuantityKg || 0,
+                        usedWeightKg: previouslyUsedWt,
+                        isDamaged: Boolean(matched.isDamaged)
+                    });
+                    if (stockInfo.stockStatus === 'OUT_OF_STOCK' || stockInfo.stockStatus === 'DAMAGED') {
+                        return res.status(400).json({
+                            success: false,
+                            message: `Roll ${matched.rollNumber || r.rollNumber || r.rollNo} cannot be issued (${stockInfo.stockStatus === 'DAMAGED' ? 'Damaged' : 'Out of stock'}): ${stockInfo.statusReason}`
+                        });
+                    }
+                    if (!stockInfo.lengthNotRecorded && stockInfo.remainingMeters != null) {
+                        remainingMetersBefore = stockInfo.remainingMeters;
+                        const requestedM = Number(r.consumedLength != null ? r.consumedLength : (r.fabricLength != null ? r.fabricLength : (r.length != null ? r.length : remainingMetersBefore)));
+                        if (requestedM > remainingMetersBefore + 0.01) {
+                            return res.status(400).json({
+                                success: false,
+                                message: `Roll ${matched.rollNumber || r.rollNumber || r.rollNo} has only ${remainingMetersBefore} m remaining; cannot issue ${requestedM} m.`
+                            });
+                        }
+                    }
+                    remainingWeightBefore = stockInfo.remainingWeightKg;
+                    const requestedKg = Number(r.consumedWeightKg != null ? r.consumedWeightKg : (r.netWeight != null ? r.netWeight : (r.totalQuantityKg != null ? r.totalQuantityKg : 0)));
+                    if (remainingWeightBefore > 0 && requestedKg > remainingWeightBefore + 0.01) {
+                        return res.status(400).json({
+                            success: false,
+                            message: `Roll ${matched.rollNumber || r.rollNumber || r.rollNo} has only ${remainingWeightBefore} Kg remaining; cannot issue ${requestedKg} Kg.`
+                        });
+                    }
+                }
+
+                const m = matched || {};
                 const consumedMeters = Number(r.consumedLength != null ? r.consumedLength : (r.fabricLength != null ? r.fabricLength : (r.length != null ? r.length : (remainingMetersBefore > 0 ? remainingMetersBefore : originalLength))));
-                const consumedWeight = originalLength > 0 && rollNetWeight > 0 ? Number(((consumedMeters / originalLength) * rollNetWeight).toFixed(2)) : (r.consumedWeightKg || null);
+                const consumedWeight = originalLength > 0 && rollNetWeight > 0
+                    ? Number(((consumedMeters / originalLength) * rollNetWeight).toFixed(2))
+                    : (r.consumedWeightKg != null ? Number(r.consumedWeightKg) : (r.netWeight != null ? Number(r.netWeight) : null));
 
-                return {
+                finalAllocatedRolls.push({
                     _id: r._id && mongoose.isValidObjectId(r._id) ? r._id : undefined,
-                    rollId: matched.rollId || (r.rollId && mongoose.isValidObjectId(r.rollId) ? r.rollId : (r._id && mongoose.isValidObjectId(r._id) ? r._id : null)),
-                    rollNumber: String(matched.rollNumber || r.rollNumber || r.rollNo || '').trim().slice(0, 50),
-                    materialName: matched.materialName || r.materialName || 'Woven Fabric Roll',
-                    materialCode: matched.materialCode || r.materialCode || '',
-                    grnId: matched.grnId || null,
-                    grnNumber: matched.grnNumber || r.grnNumber || '',
-                    poNumber: matched.poNumber || r.poNumber || '',
-                    supplierName: matched.supplierName || r.supplierName || '',
+                    rollId: m.rollId || (r.rollId && mongoose.isValidObjectId(r.rollId) ? r.rollId : (r._id && mongoose.isValidObjectId(r._id) ? r._id : null)),
+                    sourceRoll: {
+                        id: m.rollId || (r.rollId && mongoose.isValidObjectId(r.rollId) ? r.rollId : null),
+                        source: m.rollId ? (m.sourceType || 'GRN') : 'MANUAL'
+                    },
+                    rollNumber: String(m.rollNumber || r.rollNumber || r.rollNo || '').trim().slice(0, 50),
+                    materialName: m.materialName || r.materialName || 'Woven Fabric Roll',
+                    materialCode: m.materialCode || r.materialCode || '',
+                    grnId: m.grnId || null,
+                    grnNumber: m.grnNumber || r.grnNumber || '',
+                    poNumber: m.poNumber || r.poNumber || '',
+                    supplierName: m.supplierName || r.supplierName || '',
                     consumedLength: consumedMeters,
                     consumedWeightKg: consumedWeight,
-                    remainingMeters: Math.max(0, remainingMetersBefore - consumedMeters),
+                    remainingMeters: originalLength > 0 ? Math.max(0, remainingMetersBefore - consumedMeters) : null,
                     usedMeters: previouslyUsed + consumedMeters,
                     fabricLength: originalLength || null,
-                    width: r.width != null ? Number(r.width) : (matched.width != null ? Number(matched.width) : null),
+                    width: r.width != null ? Number(r.width) : (m.width != null ? Number(m.width) : null),
                     grossWeight: rollGrossWeight || null,
                     netWeight: rollNetWeight || null,
-                    totalQuantityKg: r.totalQuantityKg != null ? Number(r.totalQuantityKg) : (matched.totalQuantityKg != null ? Number(matched.totalQuantityKg) : null),
-                    totalQuantityPcs: r.totalQuantityPcs != null ? Number(r.totalQuantityPcs) : (matched.totalQuantityPcs != null ? Number(matched.totalQuantityPcs) : null)
-                };
-            });
+                    totalQuantityKg: r.totalQuantityKg != null ? Number(r.totalQuantityKg) : (m.totalQuantityKg != null ? Number(m.totalQuantityKg) : null),
+                    totalQuantityPcs: r.totalQuantityPcs != null ? Number(r.totalQuantityPcs) : (m.totalQuantityPcs != null ? Number(m.totalQuantityPcs) : null),
+                    fifoOverride: Boolean(r.fifoOverride)
+                });
+            }
         } else {
             // Case B: No rolls specified -> FIFO Auto-Allocation from oldest received GRN rolls
             let neededMeters = 0;
-            for (const item of activeBom.items) {
-                const reqQty = item.quantityPerUnit * numTargetQty;
+            for (const item of resolvedMaterials) {
+                const reqQty = Number(item.requiredQty || 0);
                 neededMeters = Math.max(neededMeters, reqQty);
             }
             if (neededMeters <= 0) {
@@ -579,6 +1003,8 @@ const createWorkOrder = async (req, res) => {
                 const poNum = grn.purchaseOrder?.poNumber || grn.poNumber || '';
                 const suppName = grn.supplier?.name || '';
                 const rawMat = grn.items?.[0]?.rawMaterial;
+                const grnRmId = rawMat?._id ? String(rawMat._id) : (rawMat ? String(rawMat) : null);
+                if (primaryRawMaterialId && grnRmId && grnRmId !== primaryRawMaterialId) continue;
                 const matName = rawMat?.name || 'Woven Fabric Roll';
                 const matCode = rawMat?.code || '';
 
@@ -680,6 +1106,46 @@ const createWorkOrder = async (req, res) => {
 
         // Step C: Create WorkOrder document (always store target in Bags and compute Kg server-side)
         const targetMetrics = computeWoTargetMetrics(numTargetQty, fgDoc, activeBom);
+        const instrCheck = validatePrintAndPackingInstructions({
+            printInstructions: rawPrintInstructions,
+            packingInstructions: rawPackingInstructions,
+            artworkFiles: rawArtworkFiles
+        });
+        if (instrCheck.error) {
+            return res.status(400).json({ success: false, message: instrCheck.error });
+        }
+
+        const cleanedInkDetails = Array.isArray(rawInkDetails)
+            ? rawInkDetails
+                .map((i) => {
+                    const colName = normalizeInkColourName(i);
+                    if (!colName) return null;
+                    const rawSide = String(i?.side || '').toUpperCase();
+                    return {
+                        name: colName,
+                        side: ['FRONT', 'BACK', 'BOTH'].includes(rawSide) ? rawSide : ''
+                    };
+                })
+                .filter(Boolean)
+            : [];
+        const cleanedInksArr = cleanedInkDetails.length > 0
+            ? cleanedInkDetails.map((i) => i.name)
+            : (Array.isArray(req.body.inks) ? req.body.inks.filter(Boolean) : (Array.isArray(req.body.inksRequired) ? req.body.inksRequired : []));
+
+        const builtJobSpec = buildWorkOrderJobSpec({
+            fgDoc,
+            customerDoc,
+            targetQty: numTargetQty,
+            targetKg: targetMetrics.targetKg,
+            priority: priority || 'MEDIUM',
+            salesOrderNumber: linkedSoDoc ? linkedSoDoc.soNumber : '',
+            jobOrderDetails,
+            inksInput: cleanedInksArr,
+            inkDetailsInput: cleanedInkDetails,
+            expectedDeliveryDate: jobOrderDetails.expectedDeliveryDate,
+            orderConfirmed: jobOrderDetails.orderConfirmed
+        });
+
         const woDocs = await WorkOrder.create([{
             tenant: tenantId,
             workOrderNumber,
@@ -692,6 +1158,7 @@ const createWorkOrder = async (req, res) => {
             allowOverPlanReason: allowOverPlan && allowOverPlanReason ? String(allowOverPlanReason).trim() : '',
             finishedGood,
             bom: activeBom._id,
+            materials: resolvedMaterials,
             targetQuantity: numTargetQty,
             targetPcs: targetMetrics.targetPcs,
             targetKg: targetMetrics.targetKg,
@@ -712,17 +1179,56 @@ const createWorkOrder = async (req, res) => {
             approvedAt: isAutoApproved ? now : null,
             assignedMachine: assignedMachine || null,
             assignedOperators: Array.isArray(req.body.assignedOperators) ? req.body.assignedOperators.filter(Boolean) : (Array.isArray(rawJobDetails.assignedOperators) ? rawJobDetails.assignedOperators.filter(Boolean) : []),
+            startStage: routingPlan.startStage,
+            skippedStages: routingPlan.skippedStages,
             stages,
             jobOrderDetails: {
                 ...jobOrderDetails,
                 totalOrderQuantityUnit: rawJobDetails.totalOrderQuantityUnit || 'Bags',
                 assignedOperators: Array.isArray(req.body.assignedOperators) ? req.body.assignedOperators.filter(Boolean) : (Array.isArray(rawJobDetails.assignedOperators) ? rawJobDetails.assignedOperators.filter(Boolean) : [])
             },
-            inks: Array.isArray(req.body.inks) ? req.body.inks.filter(Boolean) : (Array.isArray(req.body.inksRequired) ? req.body.inksRequired : []),
+            inks: cleanedInksArr,
+            inkDetails: cleanedInkDetails,
+            jobSpec: builtJobSpec,
+            printInstructions: instrCheck.printInstructions,
+            packingInstructions: instrCheck.packingInstructions,
+            artworkFiles: instrCheck.artworkFiles,
             isActive: true
         }], sessionOption);
 
         const workOrder = woDocs[0];
+
+        // Step A (Atomic): Consume raw materials & create ISSUE RollMovement rows ONLY when auto-approved
+        if (isAutoApproved) {
+            const registerRolls = finalAllocatedRolls.filter((r) => isRegisterTrackedRollEntry(r));
+            const issuedRollTotalKg = Number(registerRolls.reduce((sum, r) => sum + Number(r.consumedWeightKg ?? r.netWeight ?? r.totalQuantityKg ?? 0), 0).toFixed(3));
+
+            for (const item of resolvedMaterials) {
+                const isPrimary = item.role === 'PRIMARY_FABRIC' || (primaryRawMaterialId && String(item.rawMaterial) === primaryRawMaterialId);
+                const qtyToDeduct = (isPrimary && issuedRollTotalKg > 0) ? issuedRollTotalKg : Number(item.requiredQty || 0);
+                if (qtyToDeduct <= 0) continue;
+
+                const txnResult = await executeStockTransactionCore({
+                    tenantId,
+                    referenceNumber: workOrderNumber,
+                    itemType: 'RAW_MATERIAL',
+                    item: item.rawMaterial,
+                    transactionType: 'PRODUCTION_CONSUMPTION',
+                    quantity: qtyToDeduct,
+                    notes: `Auto-consumed for WorkOrder ${workOrderNumber}`,
+                    performedBy: req.user._id || req.user.id
+                }, sessionOption);
+
+                createdStockTransactions.push(txnResult.transaction);
+            }
+
+            await createWoIssueMovementsCore({
+                tenantId,
+                workOrder,
+                userId: req.user._id || req.user.id,
+                sessionOption
+            });
+        }
 
         if (useTransaction && session) {
             await session.commitTransaction();
@@ -924,8 +1430,45 @@ const advanceStage = async (req, res) => {
             }
         }
 
+        const reconciliationSummary = await getWorkOrderReconciliationSummary({ tenantId, workOrder, sessionOption });
+        const unreconciledRolls = reconciliationSummary.unreconciledRolls || [];
+
         // 2. Check if this was the final active stage
         if (nextStageIndex === -1 || currentStage.sequence === 8) {
+            if (unreconciledRolls.length > 0) {
+                const isOverrideRequested = Boolean(req.body.reconciliationOverride);
+                if (isOverrideRequested) {
+                    const isAdminUser = (await isTenantAdmin(req.user)) || checkIsSuperAdmin(req.user);
+                    if (!isAdminUser) {
+                        if (useTransaction && session) { await session.abortTransaction(); session.endSession(); }
+                        return res.status(403).json({
+                            success: false,
+                            message: 'Forbidden: Only Tenant Admin can override unreconciled roll balances at completion.'
+                        });
+                    }
+                    const overrideReason = String(req.body.reconciliationOverrideReason || '').trim();
+                    if (!overrideReason) {
+                        if (useTransaction && session) { await session.abortTransaction(); session.endSession(); }
+                        return res.status(400).json({
+                            success: false,
+                            message: 'A mandatory reason is required to override unreconciled roll balances.'
+                        });
+                    }
+                    workOrder.reconciliationOverride = {
+                        overridden: true,
+                        reason: overrideReason,
+                        overriddenBy: req.user._id || req.user.id,
+                        overriddenAt: now
+                    };
+                } else {
+                    const listStr = unreconciledRolls.map((r) => `${r.rollNo}: ${r.unreconciledKg} Kg`).join(', ');
+                    if (useTransaction && session) { await session.abortTransaction(); session.endSession(); }
+                    return res.status(400).json({
+                        success: false,
+                        message: `Cannot complete final stage: unreconciled roll balances remain (${listStr}). Please reconcile or return unused material to store.`
+                    });
+                }
+            }
             const previousCompletedOutput = Number(workOrder.completedQuantity || 0);
             const incrementalOutput = Math.max(0, totalStageQty - previousCompletedOutput);
 
@@ -991,13 +1534,18 @@ const advanceStage = async (req, res) => {
             { path: 'stages.machine', select: 'name code' }
         ]);
 
+        const unreconciledWarning = (nextStageIndex !== -1 && currentStage.sequence !== 8 && unreconciledRolls.length > 0)
+            ? `Unreconciled roll balances remain (${unreconciledRolls.map((r) => `${r.rollNo}: ${r.unreconciledKg} Kg`).join(', ')}). Reconcile before final stage completion.`
+            : '';
+
         return res.status(200).json({
             success: true,
             message: `Stage '${currentStage.stageName}' completed successfully.${currentStage.sequence === 8 ? ' Finished good routed to Pending QC Stock.' : ''}`,
             data: {
                 workOrder,
                 completedStage: currentStage,
-                stockTransactionCreated: outputTxn
+                stockTransactionCreated: outputTxn,
+                unreconciledWarning
             }
         });
     } catch (error) {
@@ -1188,162 +1736,14 @@ const getWorkOrders = async (req, res) => {
     }
 };
 
+const { buildUnifiedRollRegister } = require('../services/fabricRoll.service');
+
 /**
- * Helper to build comprehensive rolls dataset with complete inward & consumption traceability
+ * Helper to build comprehensive rolls dataset with complete inward & consumption traceability.
+ * Delegates to the single unified roll register service.
  */
 const buildRollsTraceabilityData = async (tenantId) => {
-    const tenantObjId = new mongoose.Types.ObjectId(tenantId);
-    const GRN = require('../models/grn.model');
-
-    const grns = await GRN.find({
-        tenant: tenantObjId,
-        'rolls.0': { $exists: true }
-    })
-        .populate('purchaseOrder', 'poNumber orderDate status')
-        .populate('supplier', 'name code')
-        .populate('items.rawMaterial', 'name code category uom color colors materialDescription materialQualityFabric laminationType fabricGrammage materialColour materialGrade')
-        .sort({ receivedDate: -1, createdAt: -1 })
-        .lean();
-
-    // Fetch all Work Orders (except CANCELLED) that have rolls allocated
-    const workOrders = await WorkOrder.find({
-        tenant: tenantObjId,
-        status: { $ne: 'CANCELLED' },
-        'jobOrderDetails.rolls.0': { $exists: true }
-    })
-        .select('workOrderNumber customer finishedGood targetQuantity completedQuantity status createdAt jobOrderDetails.rolls')
-        .populate('customer', 'name companyName code')
-        .populate('finishedGood', 'name code')
-        .sort({ createdAt: -1 })
-        .lean();
-
-    // Build roll consumption map with Work Order references
-    const rollUsageMap = {};
-    for (const wo of workOrders) {
-        const custName = wo.customer?.companyName || wo.customer?.name || 'Standard Client';
-        const fgName = wo.finishedGood?.name || wo.finishedGood?.code || '';
-        const woRolls = wo.jobOrderDetails?.rolls || [];
-
-        for (const r of woRolls) {
-            const consumedM = Number(r.consumedLength != null ? r.consumedLength : (r.fabricLength != null ? r.fabricLength : (r.length != null ? r.length : 0))) || 0;
-            const consumedKg = Number(r.consumedWeightKg != null ? r.consumedWeightKg : (r.netWeight != null ? r.netWeight : (r.grossWeight != null ? r.grossWeight : 0))) || 0;
-
-            const usageEntry = {
-                workOrderId: wo._id,
-                workOrderNumber: wo.workOrderNumber,
-                customerName: custName,
-                finishedGoodName: fgName,
-                targetQuantity: Number(wo.targetQuantity || 0),
-                completedQuantity: Number(wo.completedQuantity || 0),
-                consumedMeters: consumedM,
-                consumedWeightKg: consumedKg,
-                status: wo.status,
-                allocatedAt: wo.createdAt
-            };
-
-            const idKey = r.rollId ? String(r.rollId) : (r._id ? String(r._id) : '');
-            const numKey = String(r.rollNumber || r.rollNo || '').trim().toUpperCase();
-
-            if (idKey) {
-                if (!rollUsageMap[idKey]) rollUsageMap[idKey] = [];
-                rollUsageMap[idKey].push(usageEntry);
-            }
-            if (numKey) {
-                if (!rollUsageMap[numKey]) rollUsageMap[numKey] = [];
-                rollUsageMap[numKey].push(usageEntry);
-            }
-        }
-    }
-
-    const allRolls = [];
-    for (const grn of grns) {
-        const poNum = grn.purchaseOrder?.poNumber || grn.poNumber || '';
-        const suppName = grn.supplier?.name || '';
-        const suppCode = grn.supplier?.code || '';
-        const rawMat = grn.items?.[0]?.rawMaterial;
-        const matName = rawMat?.name || 'Woven Fabric Roll';
-        const matCode = rawMat?.code || '';
-        const matUom = rawMat?.uom || 'Kg';
-        const color = rawMat?.materialColour || rawMat?.color || (Array.isArray(rawMat?.colors) ? rawMat.colors[0] : '') || '';
-        const materialQualityFabric = rawMat?.materialQualityFabric || '';
-        const laminationType = rawMat?.laminationType || '';
-        const fabricGrammage = rawMat?.fabricGrammage || '';
-        const materialGrade = rawMat?.materialGrade || '';
-
-        for (const r of (grn.rolls || [])) {
-            const rollIdStr = String(r._id);
-            const rollNumStr = String(r.rollNumber || '').trim().toUpperCase();
-            const totalMeters = Number(r.fabricLength || 0);
-            const totalNetWeight = Number(r.netWeight || r.grossWeight || 0);
-            const totalGrossWeight = Number(r.grossWeight || r.netWeight || 0);
-
-            // Deduplicate WO usage entries
-            const rawUsageList = [...(rollUsageMap[rollIdStr] || []), ...(rollUsageMap[rollNumStr] || [])];
-            const seenWoIds = new Set();
-            const consumedByWorkOrders = [];
-            let usedMeters = 0;
-            let usedWeightKg = 0;
-
-            for (const u of rawUsageList) {
-                const woKey = String(u.workOrderId);
-                if (!seenWoIds.has(woKey)) {
-                    seenWoIds.add(woKey);
-                    consumedByWorkOrders.push(u);
-                    usedMeters += Number(u.consumedMeters || 0);
-                    usedWeightKg += Number(u.consumedWeightKg || 0);
-                }
-            }
-
-            const remainingMeters = Math.max(0, totalMeters - usedMeters);
-            const remainingWeightKg = Math.max(0, totalNetWeight - usedWeightKg);
-
-            let status = 'AVAILABLE';
-            if (remainingMeters <= 0 && totalMeters > 0) {
-                status = 'FULLY_CONSUMED';
-            } else if (usedMeters > 0) {
-                status = 'PARTIALLY_USED';
-            }
-
-            const fabricAverage = r.fabricAverage != null ? r.fabricAverage : (grn.items?.[0]?.fabricAverage != null ? grn.items[0].fabricAverage : null);
-
-            allRolls.push({
-                _id: r._id,
-                rollId: r._id,
-                rollNo: r.rollNumber,
-                rollNumber: r.rollNumber,
-                materialName: matName,
-                materialCode: matCode,
-                uom: matUom,
-                color,
-                materialQualityFabric,
-                laminationType,
-                fabricGrammage,
-                materialGrade,
-                materialDescription: rawMat?.materialDescription || '',
-                grnId: grn._id,
-                grnNumber: grn.grnNumber,
-                receivedDate: grn.receivedDate,
-                poNumber: poNum,
-                supplierName: suppName,
-                supplierCode: suppCode,
-                totalMeters,
-                usedMeters,
-                remainingMeters,
-                grossWeight: totalGrossWeight,
-                netWeight: totalNetWeight,
-                usedWeightKg,
-                remainingWeightKg,
-                width: r.width != null ? r.width : null,
-                fabricAverage,
-                totalQuantityKg: r.totalQuantityKg != null ? r.totalQuantityKg : null,
-                totalQuantityPcs: r.totalQuantityPcs != null ? r.totalQuantityPcs : null,
-                status,
-                consumedByWorkOrders
-            });
-        }
-    }
-
-    return allRolls;
+    return buildUnifiedRollRegister(tenantId);
 };
 
 /**
@@ -1363,11 +1763,76 @@ const getAvailableRolls = async (req, res) => {
             });
         }
 
-        const allRolls = await buildRollsTraceabilityData(tenantId);
-        const includeAll = req.query.all === 'true';
-        let filteredRolls = includeAll ? allRolls : allRolls.filter((r) => Number(r.remainingMeters) > 0);
+        const rawAllRolls = await buildRollsTraceabilityData(tenantId);
+        const allRolls = rawAllRolls.filter((r) => r.isActive !== false && !r.isIncomplete);
+        const {
+            search,
+            limit,
+            page,
+            rawMaterialId,
+            sortBy = 'width_fifo',
+            hideOutOfStock = 'false',
+            includeOtherMaterials = 'false'
+        } = req.query;
 
-        const { search, limit, page } = req.query;
+        const targetRmId = rawMaterialId && String(rawMaterialId).trim() ? String(rawMaterialId).trim() : null;
+        let matchingRolls = allRolls;
+        let otherMaterialsCount = 0;
+
+        if (targetRmId) {
+            matchingRolls = allRolls.filter((r) => {
+                const ids = Array.isArray(r.rawMaterialIds) ? r.rawMaterialIds : (r.rawMaterialId ? [String(r.rawMaterialId)] : []);
+                return ids.includes(targetRmId);
+            });
+            otherMaterialsCount = allRolls.length - matchingRolls.length;
+        }
+
+        let showingOtherMaterials = false;
+        let filteredRolls = matchingRolls;
+        if (targetRmId && matchingRolls.length === 0 && includeOtherMaterials === 'true') {
+            showingOtherMaterials = true;
+            filteredRolls = allRolls.map((r) => ({ ...r, isOtherMaterial: true }));
+        }
+
+        const counts = {
+            inStock: filteredRolls.filter((r) => r.stockStatus === 'IN_STOCK').length,
+            lowStock: filteredRolls.filter((r) => r.stockStatus === 'LOW_STOCK').length,
+            outOfStock: filteredRolls.filter((r) => r.stockStatus === 'OUT_OF_STOCK' || r.stockStatus === 'DAMAGED').length,
+            total: filteredRolls.length,
+            otherMaterialsCount
+        };
+
+        if (hideOutOfStock === 'true') {
+            filteredRolls = filteredRolls.filter((r) => r.stockStatus !== 'OUT_OF_STOCK' && r.stockStatus !== 'DAMAGED');
+        }
+
+        const compareFifo = (a, b) => {
+            const da = a.receivedDate ? new Date(a.receivedDate).getTime() : Number.MAX_SAFE_INTEGER;
+            const db = b.receivedDate ? new Date(b.receivedDate).getTime() : Number.MAX_SAFE_INTEGER;
+            if (da !== db) return da - db;
+            const ca = a.grnCreatedAt ? new Date(a.grnCreatedAt).getTime() : Number.MAX_SAFE_INTEGER;
+            const cb = b.grnCreatedAt ? new Date(b.grnCreatedAt).getTime() : Number.MAX_SAFE_INTEGER;
+            if (ca !== cb) return ca - cb;
+            return String(a.rollNumber || a.rollNo || '').localeCompare(String(b.rollNumber || b.rollNo || ''), undefined, { numeric: true });
+        };
+
+        const compareBySort = (a, b) => {
+            if (sortBy === 'fifo') return compareFifo(a, b);
+            const wa = (a.width !== null && a.width !== undefined && !isNaN(Number(a.width))) ? Number(a.width) : Number.MAX_SAFE_INTEGER;
+            const wb = (b.width !== null && b.width !== undefined && !isNaN(Number(b.width))) ? Number(b.width) : Number.MAX_SAFE_INTEGER;
+            if (wa !== wb) return wa - wb;
+            return compareFifo(a, b);
+        };
+
+        // In-stock & Low-stock first, Out-of-stock / Damaged at bottom
+        filteredRolls.sort((a, b) => {
+            const aOut = (a.stockStatus === 'OUT_OF_STOCK' || a.stockStatus === 'DAMAGED') ? 1 : 0;
+            const bOut = (b.stockStatus === 'OUT_OF_STOCK' || b.stockStatus === 'DAMAGED') ? 1 : 0;
+            if (aOut !== bOut) return aOut - bOut;
+            return compareBySort(a, b);
+        });
+
+        filteredRolls = filteredRolls.map((r, idx) => ({ ...r, pickOrder: idx + 1 }));
 
         if (search && String(search).trim()) {
             const s = String(search).trim().toLowerCase();
@@ -1407,6 +1872,8 @@ const getAvailableRolls = async (req, res) => {
             success: true,
             total: totalCount,
             count: filteredRolls.length,
+            counts,
+            showingOtherMaterials,
             data: filteredRolls
         });
     } catch (error) {
@@ -1436,7 +1903,8 @@ const getRollsTraceability = async (req, res) => {
             });
         }
 
-        const allRolls = await buildRollsTraceabilityData(tenantId);
+        const rawAllRolls = await buildRollsTraceabilityData(tenantId);
+        const allRolls = rawAllRolls.filter((r) => r.isActive !== false && !r.isIncomplete);
 
         let rolls = allRolls;
         const { status, search } = req.query;
@@ -2039,6 +2507,13 @@ const updateWorkOrder = async (req, res) => {
             priority,
             assignedMachine,
             assignedOperators,
+            startStage,
+            skippedStages,
+            materials: rawMaterialsInput,
+            inkDetails: rawInkDetails,
+            printInstructions: rawPrintInstructions,
+            packingInstructions: rawPackingInstructions,
+            artworkFiles: rawArtworkFiles,
             description,
             remarks,
             inks,
@@ -2077,10 +2552,10 @@ const updateWorkOrder = async (req, res) => {
 
         if (targetQuantity !== undefined) {
             const numTarget = Number(targetQuantity);
-            if (isNaN(numTarget) || numTarget < 1) {
+            if (isNaN(numTarget) || numTarget < 1 || !Number.isInteger(numTarget)) {
                 return res.status(400).json({
                     success: false,
-                    message: 'targetQuantity must be at least 1.'
+                    message: 'Target quantity in Bags must be a whole number (integer >= 1).'
                 });
             }
             workOrder.targetQuantity = numTarget;
@@ -2089,6 +2564,38 @@ const updateWorkOrder = async (req, res) => {
                 workOrder.balanceQuantity = Math.max(0, diff);
                 workOrder.balanceStatus = workOrder.balanceQuantity > 0 ? 'PENDING' : 'RESOLVED';
             }
+        }
+
+        if (startStage !== undefined || skippedStages !== undefined) {
+            const hasLoggedProd = Number(workOrder.completedQuantity || 0) > 0
+                || (workOrder.stages || []).some((s) => Number(s.completedQuantity || s.goodOutputQty || 0) > 0);
+            if (hasLoggedProd) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Cannot change production routing: production has already been logged on this Work Order.'
+                });
+            }
+            if (!isAdminUser) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Forbidden: Only Tenant Admin can change Work Order production routing.'
+                });
+            }
+            const tenantDoc = await Tenant.findById(tenantId).lean();
+            const routingPlan = buildWorkOrderStages({
+                tenantDoc,
+                startStage: startStage !== undefined ? startStage : workOrder.startStage,
+                skippedStages: skippedStages !== undefined ? skippedStages : workOrder.skippedStages,
+                assignedMachine: assignedMachine !== undefined ? assignedMachine : workOrder.assignedMachine,
+                isAutoApproved: effectiveApprovalStatus === 'APPROVED',
+                now: new Date()
+            });
+            if (routingPlan.error) {
+                return res.status(400).json({ success: false, message: routingPlan.error });
+            }
+            workOrder.startStage = routingPlan.startStage;
+            workOrder.skippedStages = routingPlan.skippedStages;
+            workOrder.stages = routingPlan.stages;
         }
 
         if (priority) {
@@ -2104,9 +2611,18 @@ const updateWorkOrder = async (req, res) => {
                         message: 'Assigned Machine not found or does not belong to this tenant.'
                     });
                 }
+                const effectiveStartStage = workOrder.startStage
+                    || (workOrder.stages || []).find((s) => s.status !== 'SKIPPED')?.stageName
+                    || 'FLEXO_PRINTING';
+                if (Array.isArray(machineDoc.productionStages) && machineDoc.productionStages.length > 0 && !machineDoc.productionStages.includes(effectiveStartStage)) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Selected machine '${machineDoc.name}' is not mapped to start stage '${STAGE_DISPLAY_NAMES[effectiveStartStage] || effectiveStartStage}'.`
+                    });
+                }
                 workOrder.assignedMachine = assignedMachine;
                 const activeStage = workOrder.stages.find(s => s.status === 'ACTIVE');
-                if (activeStage && !activeStage.machine) {
+                if (activeStage) {
                     activeStage.machine = assignedMachine;
                 }
             } else {
@@ -2130,6 +2646,25 @@ const updateWorkOrder = async (req, res) => {
         if (inks !== undefined && Array.isArray(inks)) {
             workOrder.inks = inks.filter(i => i && String(i).trim() !== '').map(i => String(i).trim());
         }
+        if (rawInkDetails !== undefined && Array.isArray(rawInkDetails)) {
+            workOrder.inkDetails = rawInkDetails
+                .filter((i) => i && i.name && String(i.name).trim())
+                .map((i) => ({ name: String(i.name).trim(), side: ['FRONT', 'BACK', 'BOTH'].includes(i.side) ? i.side : 'BOTH' }));
+            workOrder.inks = workOrder.inkDetails.map((i) => i.name);
+        }
+        if (rawPrintInstructions !== undefined || rawPackingInstructions !== undefined || rawArtworkFiles !== undefined) {
+            const instrCheck = validatePrintAndPackingInstructions({
+                printInstructions: rawPrintInstructions !== undefined ? rawPrintInstructions : workOrder.printInstructions,
+                packingInstructions: rawPackingInstructions !== undefined ? rawPackingInstructions : workOrder.packingInstructions,
+                artworkFiles: rawArtworkFiles !== undefined ? rawArtworkFiles : workOrder.artworkFiles
+            });
+            if (instrCheck.error) {
+                return res.status(400).json({ success: false, message: instrCheck.error });
+            }
+            if (rawPrintInstructions !== undefined) workOrder.printInstructions = instrCheck.printInstructions;
+            if (rawPackingInstructions !== undefined) workOrder.packingInstructions = instrCheck.packingInstructions;
+            if (rawArtworkFiles !== undefined) workOrder.artworkFiles = instrCheck.artworkFiles;
+        }
 
         workOrder.unit = 'Bags';
 
@@ -2150,6 +2685,23 @@ const updateWorkOrder = async (req, res) => {
             FinishedGood.findById(workOrder.finishedGood).lean(),
             workOrder.bom ? BOM.findById(workOrder.bom).populate({ path: 'items.rawMaterial', select: 'name code uom', populate: { path: 'uom', select: 'name symbol abbreviation' } }).lean() : Promise.resolve(null)
         ]);
+        if (rawMaterialsInput !== undefined) {
+            const matPlan = await resolveAndValidateWoMaterials({
+                tenantId,
+                rawMaterialsInput,
+                activeBom: bomDocForTarget,
+                targetQty: workOrder.targetQuantity
+            });
+            if (matPlan.error) {
+                return res.status(400).json({ success: false, message: matPlan.error });
+            }
+            workOrder.materials = matPlan.materials;
+        } else if (Array.isArray(workOrder.materials) && workOrder.materials.length > 0 && targetQuantity !== undefined) {
+            workOrder.materials = workOrder.materials.map((m) => ({
+                ...(m.toObject ? m.toObject() : m),
+                requiredQty: Number((Number(m.qtyPerBag || 0) * Number(workOrder.targetQuantity || 0)).toFixed(3))
+            }));
+        }
         const targetMetrics = computeWoTargetMetrics(workOrder.targetQuantity, fgDocForTarget, bomDocForTarget);
         workOrder.targetPcs = targetMetrics.targetPcs;
         workOrder.targetKg = targetMetrics.targetKg;
@@ -2159,6 +2711,20 @@ const updateWorkOrder = async (req, res) => {
         const compKg = Number(workOrder.completedKg || 0);
         workOrder.balancePcs = Math.max(0, targetMetrics.targetPcs - compPcs);
         workOrder.balanceKg = Math.max(0, Number((targetMetrics.targetKg - compKg).toFixed(2)));
+        const custDocForSpec = workOrder.customer ? await Customer.findById(workOrder.customer).select('companyName name').lean() : null;
+        workOrder.jobSpec = buildWorkOrderJobSpec({
+            fgDoc: fgDocForTarget,
+            customerDoc: custDocForSpec,
+            targetQty: workOrder.targetQuantity,
+            targetKg: workOrder.targetKg,
+            priority: workOrder.priority,
+            salesOrderNumber: workOrder.salesOrderNumber,
+            jobOrderDetails: workOrder.jobOrderDetails,
+            inksInput: workOrder.inks,
+            inkDetailsInput: workOrder.inkDetails,
+            expectedDeliveryDate: workOrder.jobOrderDetails?.expectedDeliveryDate,
+            orderConfirmed: workOrder.jobOrderDetails?.orderConfirmed
+        });
 
         const effectiveSoId = incomingSoId !== undefined ? incomingSoId : workOrder.salesOrder;
         const effectiveSoLineId = salesOrderLineId !== undefined ? salesOrderLineId : workOrder.salesOrderLineId;
@@ -2564,6 +3130,273 @@ const getPendingProductionLines = async (req, res) => {
     }
 };
 
+/**
+ * @desc    Get roll reconciliation summary & movement ledger for a Work Order
+ * @route   GET /api/work-orders/:woId/roll-reconciliation
+ * @access  Private (PRODUCTION:READ)
+ */
+const getWoRollReconciliation = async (req, res) => {
+    try {
+        const tenantId = req.user?.tenant;
+        if (!tenantId) {
+            return res.status(403).json({ success: false, message: 'Tenant context is missing.' });
+        }
+        const workOrder = await WorkOrder.findOne({ _id: req.params.woId, tenant: tenantId }).lean();
+        if (!workOrder) {
+            return res.status(404).json({ success: false, message: 'Work Order not found.' });
+        }
+        const summary = await getWorkOrderReconciliationSummary({ tenantId, workOrder });
+        return res.status(200).json({
+            success: true,
+            data: summary
+        });
+    } catch (error) {
+        console.error('Error in getWoRollReconciliation:', error);
+        return res.status(500).json({ success: false, message: error.message || 'Failed to load roll reconciliation.' });
+    }
+};
+
+/**
+ * @desc    Save roll reconciliation entries (CONSUMPTION, WASTAGE, RETURN) atomically
+ * @route   POST /api/work-orders/:woId/roll-reconciliation
+ * @access  Private (PRODUCTION:UPDATE)
+ */
+const saveWoRollReconciliationEndpoint = async (req, res) => {
+    const tenantId = req.user?.tenant;
+    if (!tenantId) {
+        return res.status(403).json({ success: false, message: 'Tenant context is missing.' });
+    }
+    const { entries = [], stage = '' } = req.body;
+    if (!Array.isArray(entries) || entries.length === 0) {
+        return res.status(400).json({ success: false, message: 'At least one roll reconciliation entry is required.' });
+    }
+
+    let session = null;
+    let useTransaction = true;
+    try {
+        session = await mongoose.startSession();
+        session.startTransaction();
+    } catch (err) {
+        useTransaction = false;
+    }
+
+    try {
+        const sessionOption = useTransaction ? { session } : {};
+        const woQuery = WorkOrder.findOne({ _id: req.params.woId, tenant: tenantId });
+        if (useTransaction && session) woQuery.session(session);
+        const workOrder = await woQuery;
+        if (!workOrder) {
+            if (useTransaction && session) { await session.abortTransaction(); session.endSession(); }
+            return res.status(404).json({ success: false, message: 'Work Order not found.' });
+        }
+        if ((workOrder.approvalStatus || 'APPROVED') !== 'APPROVED') {
+            if (useTransaction && session) { await session.abortTransaction(); session.endSession(); }
+            return res.status(400).json({ success: false, message: 'Work Order must be approved before reconciling rolls.' });
+        }
+
+        const created = await saveWoRollReconciliation({
+            tenantId,
+            workOrder,
+            entries,
+            stage,
+            userId: req.user._id || req.user.id,
+            sessionOption
+        });
+        if (created.length === 0) {
+            if (useTransaction && session) { await session.abortTransaction(); session.endSession(); }
+            return res.status(400).json({ success: false, message: 'Enter at least one non-zero Consumed, Wastage, or Return quantity.' });
+        }
+
+        if (useTransaction && session) {
+            await session.commitTransaction();
+            session.endSession();
+        }
+
+        const updatedSummary = await getWorkOrderReconciliationSummary({ tenantId, workOrder });
+        return res.status(201).json({
+            success: true,
+            message: `Saved ${created.length} roll movement ${created.length === 1 ? 'entry' : 'entries'} successfully.`,
+            data: updatedSummary
+        });
+    } catch (error) {
+        if (useTransaction && session) {
+            if (session.inTransaction()) await session.abortTransaction();
+            session.endSession();
+        }
+        console.error('Error in saveWoRollReconciliationEndpoint:', error);
+        return res.status(400).json({ success: false, message: error.message || 'Failed to save roll reconciliation.' });
+    }
+};
+
+/**
+ * @desc    Edit a RollMovement (Tenant Admin only: creates revision row & marks old SUPERSEDED)
+ * @route   PUT /api/work-orders/:woId/roll-movements/:movementId
+ * @access  Private (Tenant Admin only)
+ */
+const editRollMovementEndpoint = async (req, res) => {
+    const tenantId = req.user?.tenant;
+    if (!tenantId) {
+        return res.status(403).json({ success: false, message: 'Tenant context is missing.' });
+    }
+
+    let session = null;
+    let useTransaction = true;
+    try {
+        session = await mongoose.startSession();
+        session.startTransaction();
+    } catch (err) {
+        useTransaction = false;
+    }
+
+    try {
+        const sessionOption = useTransaction ? { session } : {};
+        const woQuery = WorkOrder.findOne({ _id: req.params.woId, tenant: tenantId });
+        if (useTransaction && session) woQuery.session(session);
+        const workOrder = await woQuery;
+        if (!workOrder) {
+            if (useTransaction && session) { await session.abortTransaction(); session.endSession(); }
+            return res.status(404).json({ success: false, message: 'Work Order not found.' });
+        }
+
+        const result = await editOrVoidRollMovement({
+            tenantId,
+            workOrder,
+            movementId: req.params.movementId,
+            action: 'EDIT',
+            newQuantityKg: req.body.quantityKg,
+            newLengthM: req.body.lengthM,
+            reason: req.body.reason,
+            userId: req.user._id || req.user.id,
+            sessionOption
+        });
+
+        if (useTransaction && session) {
+            await session.commitTransaction();
+            session.endSession();
+        }
+
+        const updatedSummary = await getWorkOrderReconciliationSummary({ tenantId, workOrder });
+        return res.status(200).json({
+            success: true,
+            message: 'Roll movement updated (new revision created).',
+            data: { ...updatedSummary, revision: result.revision }
+        });
+    } catch (error) {
+        if (useTransaction && session) {
+            if (session.inTransaction()) await session.abortTransaction();
+            session.endSession();
+        }
+        console.error('Error in editRollMovementEndpoint:', error);
+        return res.status(400).json({ success: false, message: error.message || 'Failed to edit roll movement.' });
+    }
+};
+
+/**
+ * @desc    Void a RollMovement (Tenant Admin only: marks SUPERSEDED & reverses stock if RETURN)
+ * @route   DELETE /api/work-orders/:woId/roll-movements/:movementId
+ * @access  Private (Tenant Admin only)
+ */
+const voidRollMovementEndpoint = async (req, res) => {
+    const tenantId = req.user?.tenant;
+    if (!tenantId) {
+        return res.status(403).json({ success: false, message: 'Tenant context is missing.' });
+    }
+
+    let session = null;
+    let useTransaction = true;
+    try {
+        session = await mongoose.startSession();
+        session.startTransaction();
+    } catch (err) {
+        useTransaction = false;
+    }
+
+    try {
+        const sessionOption = useTransaction ? { session } : {};
+        const woQuery = WorkOrder.findOne({ _id: req.params.woId, tenant: tenantId });
+        if (useTransaction && session) woQuery.session(session);
+        const workOrder = await woQuery;
+        if (!workOrder) {
+            if (useTransaction && session) { await session.abortTransaction(); session.endSession(); }
+            return res.status(404).json({ success: false, message: 'Work Order not found.' });
+        }
+
+        await editOrVoidRollMovement({
+            tenantId,
+            workOrder,
+            movementId: req.params.movementId,
+            action: 'VOID',
+            reason: req.body?.reason || req.query?.reason,
+            userId: req.user._id || req.user.id,
+            sessionOption
+        });
+
+        if (useTransaction && session) {
+            await session.commitTransaction();
+            session.endSession();
+        }
+
+        const updatedSummary = await getWorkOrderReconciliationSummary({ tenantId, workOrder });
+        return res.status(200).json({
+            success: true,
+            message: 'Roll movement voided and marked superseded.',
+            data: updatedSummary
+        });
+    } catch (error) {
+        if (useTransaction && session) {
+            if (session.inTransaction()) await session.abortTransaction();
+            session.endSession();
+        }
+        console.error('Error in voidRollMovementEndpoint:', error);
+        return res.status(400).json({ success: false, message: error.message || 'Failed to void roll movement.' });
+    }
+};
+
+/**
+ * @desc    Get complete Material Traceability overview for a Work Order
+ * @route   GET /api/work-orders/:woId/material-traceability
+ * @access  Private (PRODUCTION:READ)
+ */
+const getWoMaterialTraceability = async (req, res) => {
+    try {
+        const tenantId = req.user?.tenant;
+        if (!tenantId) {
+            return res.status(403).json({ success: false, message: 'Tenant context is missing.' });
+        }
+        const data = await getWorkOrderMaterialTraceability({ tenantId, workOrderId: req.params.woId });
+        if (!data) {
+            return res.status(404).json({ success: false, message: 'Work Order not found.' });
+        }
+        return res.status(200).json({ success: true, data });
+    } catch (error) {
+        console.error('Error in getWoMaterialTraceability:', error);
+        return res.status(500).json({ success: false, message: error.message || 'Failed to load material traceability.' });
+    }
+};
+
+/**
+ * @desc    Get full running-balance lifecycle of a single roll across all Work Orders
+ * @route   GET /api/work-orders/rolls/:rollId/lifecycle
+ * @access  Private (PRODUCTION:READ or INVENTORY:READ)
+ */
+const getRollLifecycleEndpoint = async (req, res) => {
+    try {
+        const tenantId = req.user?.tenant;
+        if (!tenantId) {
+            return res.status(403).json({ success: false, message: 'Tenant context is missing.' });
+        }
+        const rollId = req.params.rollId || req.params.id;
+        const data = await getSingleRollLifecycle({ tenantId, rollId });
+        if (!data) {
+            return res.status(404).json({ success: false, message: 'Roll not found.' });
+        }
+        return res.status(200).json({ success: true, data });
+    } catch (error) {
+        console.error('Error in getRollLifecycleEndpoint:', error);
+        return res.status(500).json({ success: false, message: error.message || 'Failed to load roll lifecycle.' });
+    }
+};
+
 module.exports = {
     createWorkOrder,
     updateWorkOrder,
@@ -2578,5 +3411,11 @@ module.exports = {
     getAvailableRolls,
     getRollsTraceability,
     skipStage,
-    unskipStage
+    unskipStage,
+    getWoRollReconciliation,
+    saveWoRollReconciliationEndpoint,
+    editRollMovementEndpoint,
+    voidRollMovementEndpoint,
+    getWoMaterialTraceability,
+    getRollLifecycleEndpoint
 };

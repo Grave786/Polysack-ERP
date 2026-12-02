@@ -42,11 +42,36 @@ export default function ViewSalesOrderModal({ isOpen, salesOrder, onClose, onGen
             .map(([unit, qty]) => `${qty % 1 === 0 ? qty.toLocaleString('en-IN') : Number(qty.toFixed(3)).toLocaleString('en-IN')} ${unit}`)
             .join(' + ')
         : '0 Pcs';
-    const subtotal = salesOrder.totalValue || salesOrder.totalAmount || 0;
-    const isGstExempt = salesOrder.gstTreatment === 'EXEMPT';
+    const lineItemsSubtotal = items.reduce(
+        (sum, it) => sum + (Number(it.quantity || 0) * Number(it.ratePerUnit || 0)),
+        0
+    );
+    const itemsSubtotal = Number(salesOrder.itemsSubtotal || 0) > 0
+        ? Number(salesOrder.itemsSubtotal)
+        : (lineItemsSubtotal > 0 ? lineItemsSubtotal : Number(salesOrder.totalValue || salesOrder.totalAmount || 0));
+    const discountAmount = salesOrder.discountAmount !== undefined && salesOrder.discountAmount !== null
+        ? Number(salesOrder.discountAmount)
+        : (String(salesOrder.discountType || 'FIXED').toUpperCase() === 'PERCENT'
+            ? Number(((itemsSubtotal * Number(salesOrder.discountValue || 0)) / 100).toFixed(2))
+            : Number(salesOrder.discountValue || 0));
+    const freightAmount = Number(salesOrder.freightAmount ?? salesOrder.freightCharges ?? 0);
+    const insuranceAmount = Number(salesOrder.insuranceAmount ?? salesOrder.insuranceCharges ?? 0);
+    const otherChargesAmount = Number(salesOrder.otherChargesAmount ?? salesOrder.otherCharges ?? 0);
+    const taxableValue = salesOrder.taxableValue !== undefined && salesOrder.taxableValue !== null
+        ? Number(salesOrder.taxableValue)
+        : Math.max(0, Number((itemsSubtotal - discountAmount + freightAmount + insuranceAmount + otherChargesAmount).toFixed(2)));
+    const isGstExempt = String(salesOrder.gstTreatment || 'TAXABLE').toUpperCase() === 'EXEMPT';
     const gstRate = isGstExempt ? 0 : (salesOrder.gstRate ?? 18);
-    const gstAmount = isGstExempt ? 0 : (salesOrder.gstAmount ?? Math.round((subtotal * gstRate) / 100));
-    const grandTotal = isGstExempt ? subtotal : (salesOrder.grandTotal ?? (subtotal + gstAmount));
+    const gstAmount = isGstExempt
+        ? 0
+        : Number(salesOrder.gstAmount ?? salesOrder.taxAmount ?? Number(((taxableValue * gstRate) / 100).toFixed(2)));
+    const preRoundTotal = taxableValue + gstAmount;
+    const roundOff = salesOrder.roundOff !== undefined && salesOrder.roundOff !== null
+        ? Number(salesOrder.roundOff)
+        : (salesOrder.autoRoundOff !== false ? Number((Math.round(preRoundTotal) - preRoundTotal).toFixed(2)) : 0);
+    const grandTotal = Number(salesOrder.grandTotal || 0) > 0
+        ? Number(salesOrder.grandTotal)
+        : Number((preRoundTotal + roundOff).toFixed(2));
 
     return (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">

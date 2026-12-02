@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Truck, Plus, RefreshCw, CheckCircle2, Eye, PackageCheck, AlertCircle, UploadCloud, ShieldCheck, Calendar, X, Download, FileText, Pencil } from 'lucide-react';
+import { Truck, Plus, RefreshCw, CheckCircle2, PackageCheck, AlertCircle, UploadCloud, ShieldCheck, Calendar, X, Download, FileText } from 'lucide-react';
 import TabbedResourcePage from '../components/shared/TabbedResourcePage';
 import SlideOverPanel from '../components/shared/SlideOverPanel';
 import SearchableSelect from '../components/shared/SearchableSelect';
@@ -19,6 +19,7 @@ export default function DispatchPage() {
     const [isDrawerOpen, setIsDrawerOpen] = useState(false);
     const [refreshKey, setRefreshKey] = useState(0);
     const [viewingDispatchData, setViewingDispatchData] = useState(null);
+    const [returnToDispatchView, setReturnToDispatchView] = useState(null);
     const [uploadPodData, setUploadPodData] = useState(null);
     const [editDispatch, setEditDispatch] = useState(null);
 
@@ -66,14 +67,21 @@ export default function DispatchPage() {
         setIsDrawerOpen(true);
     };
 
-    // Open Drawer for Editing Existing Dispatch (Tenant Admin Only)
-    const handleOpenEditDispatch = (row) => {
+    const handleOpenEditDispatch = (row, fromViewModal = false) => {
         const status = (row.deliveryStatus || row.status || '').toUpperCase();
         if (status === 'DELIVERED' || status === 'RETURNED' || row.podConfirmedAt) {
             toast.error('Cannot edit a dispatch note that has already been delivered or POD-confirmed.');
+            if (fromViewModal) {
+                setViewingDispatchData(row);
+            }
             return;
         }
 
+        if (fromViewModal) {
+            setReturnToDispatchView(row);
+        } else {
+            setReturnToDispatchView(null);
+        }
         setEditDispatch(row);
 
         const isPos = row.sourceType === 'POS_INVOICE' || Boolean(row.invoice && !row.salesOrder);
@@ -470,6 +478,10 @@ export default function DispatchPage() {
                     setIsDrawerOpen(false);
                     setEditDispatch(null);
                     setRefreshKey((prev) => prev + 1);
+                    if (returnToDispatchView) {
+                        setViewingDispatchData(res.data.data || editDispatch);
+                        setReturnToDispatchView(null);
+                    }
                 }
             } else {
                 const res = await axiosInstance.post('/dispatches', payload);
@@ -683,33 +695,11 @@ export default function DispatchPage() {
             header: 'ACTIONS',
             render: (row) => {
                 const status = (row.deliveryStatus || row.status || 'IN_TRANSIT').toUpperCase();
-                const isDelivered = status === 'DELIVERED';
                 const isPendingApproval = status === 'POD_PENDING_APPROVAL';
                 const isInTransit = status === 'IN_TRANSIT';
 
                 return (
                     <div className="flex items-center gap-1.5 justify-end">
-                        <button
-                            type="button"
-                            onClick={() => setViewingDispatchData(row)}
-                            className="px-2.5 py-1 bg-app-bg hover:bg-card-bg border border-border text-text-muted hover:text-text-main rounded text-[11px] font-semibold transition-colors cursor-pointer flex items-center gap-1"
-                            title="View Gate Pass / Challan & Details"
-                        >
-                            <Eye size={13} />
-                            <span>View</span>
-                        </button>
-
-                        {isTenantAdminUser && (
-                            <button
-                                type="button"
-                                onClick={() => handleOpenEditDispatch(row)}
-                                className="text-gray-500 hover:text-amber-600 mr-1.5 cursor-pointer"
-                                title="Edit Vehicle Dispatch & Gate Pass (Tenant Admin Only)"
-                            >
-                                <Pencil size={14} />
-                            </button>
-                        )}
-
                         {isInTransit && (
                             <button
                                 type="button"
@@ -1198,7 +1188,8 @@ export default function DispatchPage() {
             label: 'Vehicle Dispatches',
             resourcePath: '/dispatches',
             columns: columns,
-            availableStatuses: ['IN_TRANSIT', 'POD_PENDING_APPROVAL', 'DELIVERED', 'RETURNED']
+            availableStatuses: ['IN_TRANSIT', 'POD_PENDING_APPROVAL', 'DELIVERED', 'RETURNED'],
+            onView: (row) => setViewingDispatchData(row)
         },
         {
             key: 'delivery-register',
@@ -1278,6 +1269,10 @@ export default function DispatchPage() {
                 onClose={() => {
                     setIsDrawerOpen(false);
                     setEditDispatch(null);
+                    if (returnToDispatchView) {
+                        setViewingDispatchData(returnToDispatchView);
+                        setReturnToDispatchView(null);
+                    }
                 }}
                 title={editDispatch ? `Edit Vehicle Dispatch & Gate Pass (${editDispatch.dispatchNumber})` : 'Plan Vehicle Dispatch & Gate Pass'}
                 subtitle={
@@ -1304,6 +1299,10 @@ export default function DispatchPage() {
                                 onClick={() => {
                                     setIsDrawerOpen(false);
                                     setEditDispatch(null);
+                                    if (returnToDispatchView) {
+                                        setViewingDispatchData(returnToDispatchView);
+                                        setReturnToDispatchView(null);
+                                    }
                                 }}
                                 className="px-4 py-2.5 text-sm font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
                             >
@@ -1696,6 +1695,8 @@ export default function DispatchPage() {
                 onClose={() => setViewingDispatchData(null)}
                 onOpenUploadPod={(disp) => setUploadPodData(disp)}
                 onSuccess={() => setRefreshKey((prev) => prev + 1)}
+                canEdit={isTenantAdminUser}
+                onEdit={isTenantAdminUser ? (disp) => handleOpenEditDispatch(disp, true) : null}
             />
 
             {/* Modal: Step 1 Upload POD */}

@@ -2,8 +2,8 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
     PhoneCall, AlertTriangle, Plus, RefreshCw, ClipboardList,
-    CheckCircle2, XCircle, Eye, Pencil, Trash2, AlertCircle,
-    Upload, X as XIcon, FileText, Package, ShoppingCart, Clock, Check
+    CheckCircle2, XCircle, Trash2, AlertCircle,
+    Upload, X as XIcon, FileText, Package, ShoppingCart, Clock, Check, Edit3
 } from 'lucide-react';
 import TabbedResourcePage from '../components/shared/TabbedResourcePage';
 import SearchableSelect from '../components/shared/SearchableSelect';
@@ -225,6 +225,9 @@ export default function CustomerCrmPage() {
     };
 
     // Fetch full order enquiry details when opening view modal to ensure latest followUpHistory
+    const [externalViewRecord, setExternalViewRecord] = useState(null);
+    const [returnToCrmView, setReturnToCrmView] = useState(null);
+
     useEffect(() => {
         if (viewingEnquiry?._id) {
             axiosInstance.get(`/crm/enquiries/${viewingEnquiry._id}`)
@@ -912,6 +915,8 @@ export default function CustomerCrmPage() {
             }
             if (res.data?.success) {
                 toast.success(editingEnquiry ? 'Sales lead updated!' : 'Sales lead logged!');
+                const wasReturningToEnquiry = returnToCrmView?.tabKey === 'enquiries';
+                const savedEnq = res.data.data || editingEnquiry;
                 setIsEnquiryDrawerOpen(false);
                 setEditingEnquiry(null);
                 setEnquiryForm({
@@ -921,6 +926,10 @@ export default function CustomerCrmPage() {
                 });
                 setIsEnquiryDescManuallyEdited(false);
                 setRefreshKey((p) => p + 1);
+                if (wasReturningToEnquiry && savedEnq) {
+                    setReturnToCrmView(null);
+                    setViewingEnquiry(savedEnq);
+                }
             }
         } catch (err) {
             toast.error(err.response?.data?.message || 'Failed to save order enquiry');
@@ -1102,17 +1111,6 @@ export default function CustomerCrmPage() {
                 <div className="flex items-center gap-1.5 flex-wrap">
                     <button
                         type="button"
-                        title="Edit Interaction"
-                        onClick={() => {
-                            setSelectedInteraction(row);
-                            setIsInteractionModalOpen(true);
-                        }}
-                        className="p-1.5 text-text-muted hover:text-primary rounded-md hover:bg-app-bg transition-colors cursor-pointer"
-                    >
-                        <Pencil size={13} />
-                    </button>
-                    <button
-                        type="button"
                         title="Delete Interaction"
                         onClick={() => handleDeleteInteraction(row)}
                         className="p-1.5 text-text-muted hover:text-rose-600 rounded-md hover:bg-rose-50 transition-colors cursor-pointer"
@@ -1174,17 +1172,6 @@ export default function CustomerCrmPage() {
             header: 'ACTIONS',
             render: (row) => (
                 <div className="flex items-center gap-1.5 flex-wrap">
-                    <button
-                        type="button"
-                        title="Edit Complaint"
-                        onClick={() => {
-                            setSelectedComplaint(row);
-                            setIsComplaintModalOpen(true);
-                        }}
-                        className="p-1.5 text-text-muted hover:text-primary rounded-md hover:bg-app-bg transition-colors cursor-pointer"
-                    >
-                        <Pencil size={13} />
-                    </button>
                     <button
                         type="button"
                         title="Delete Complaint"
@@ -1561,9 +1548,24 @@ export default function CustomerCrmPage() {
                         </div>
 
                         <div className="p-4 border-t border-border bg-app-bg flex items-center justify-between gap-2 shrink-0">
-                            <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
-                                Close
-                            </button>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        const enq = viewingEnquiry;
+                                        setViewingEnquiry(null);
+                                        setReturnToCrmView({ tabKey: 'enquiries', record: enq });
+                                        handleEditEnquiry(enq);
+                                    }}
+                                    className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
+                                >
+                                    <Edit3 size={13} />
+                                    <span>Edit</span>
+                                </button>
+                                <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
+                                    Close
+                                </button>
+                            </div>
                             <div className="flex items-center gap-2">
                                 {(viewingEnquiry.status === 'Pending Approval' || viewingEnquiry.soApprovalStatus === 'Pending Approval') && canApprove && (
                                     <>
@@ -1658,22 +1660,6 @@ export default function CustomerCrmPage() {
                         )}
                         <button
                             type="button"
-                            title="View Details"
-                            onClick={() => setViewingEnquiry(row)}
-                            className="p-1.5 text-text-muted hover:text-sky-600 rounded-md hover:bg-sky-50 transition-colors cursor-pointer"
-                        >
-                            <Eye size={13} />
-                        </button>
-                        <button
-                            type="button"
-                            title="Edit"
-                            onClick={() => handleEditEnquiry(row)}
-                            className="p-1.5 text-text-muted hover:text-primary rounded-md hover:bg-app-bg transition-colors cursor-pointer"
-                        >
-                            <Pencil size={13} />
-                        </button>
-                        <button
-                            type="button"
                             title="Delete"
                             onClick={() => handleDeleteEnquiry(row)}
                             className="p-1.5 text-text-muted hover:text-rose-600 rounded-md hover:bg-rose-50 transition-colors cursor-pointer"
@@ -1688,7 +1674,7 @@ export default function CustomerCrmPage() {
 
     // ── Tab definitions — Order Enquiries is first/default ───────────────────
     const tabs = useMemo(() => [
-        { key: 'enquiries', label: 'Order Enquiries', resourcePath: '/crm/enquiries', columns: enquiryColumns, availableStatuses: ['Open', 'Pending Approval', 'Approved', 'Rejected', 'Confirmed', 'Lost'], defaultStatus: 'All Statuses' },
+        { key: 'enquiries', label: 'Order Enquiries', resourcePath: '/crm/enquiries', columns: enquiryColumns, availableStatuses: ['Open', 'Pending Approval', 'Approved', 'Rejected', 'Confirmed', 'Lost'], defaultStatus: 'All Statuses', onView: (row) => setViewingEnquiry(row) },
         { 
             key: 'follow-ups', 
             label: 'Follow-up Logs', 
@@ -1770,11 +1756,23 @@ export default function CustomerCrmPage() {
                 extraFilterParams={enquiryExtraFilterParams}
                 onEdit={(rec, tabKey) => {
                     if (tabKey === 'enquiries') {
+                        setReturnToCrmView({ tabKey: 'enquiries', record: rec });
                         handleEditEnquiry(rec);
+                    } else if (tabKey === 'follow-ups') {
+                        setReturnToCrmView({ tabKey: 'follow-ups', record: rec });
+                        setSelectedInteraction(rec);
+                        setIsInteractionModalOpen(true);
+                    } else if (tabKey === 'complaints') {
+                        setReturnToCrmView({ tabKey: 'complaints', record: rec });
+                        setSelectedComplaint(rec);
+                        setIsComplaintModalOpen(true);
                     }
                 }}
-                externalViewRecord={null}
-                onClearExternalViewRecord={() => setViewingEnquiry(null)}
+                externalViewRecord={externalViewRecord}
+                onClearExternalViewRecord={() => {
+                    setExternalViewRecord(null);
+                    setViewingEnquiry(null);
+                }}
             />
 
             {/* ─── Drawer 1: Log Customer Interaction ────────────────────────── */}
@@ -1977,9 +1975,24 @@ export default function CustomerCrmPage() {
                         </div>
 
                         <div className="p-4 border-t border-border bg-app-bg flex items-center justify-between gap-2 shrink-0">
-                            <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
-                                Close
-                            </button>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        const enq = viewingEnquiry;
+                                        setViewingEnquiry(null);
+                                        setReturnToCrmView({ tabKey: 'enquiries', record: enq });
+                                        handleEditEnquiry(enq);
+                                    }}
+                                    className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
+                                >
+                                    <Edit3 size={13} />
+                                    <span>Edit</span>
+                                </button>
+                                <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
+                                    Close
+                                </button>
+                            </div>
                             <div className="flex items-center gap-2">
                                 {(viewingEnquiry.status === 'Pending Approval' || viewingEnquiry.soApprovalStatus === 'Pending Approval') && canApprove && (
                                     <>
@@ -2256,9 +2269,24 @@ export default function CustomerCrmPage() {
                         </div>
 
                         <div className="p-4 border-t border-border bg-app-bg flex items-center justify-between gap-2 shrink-0">
-                            <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
-                                Close
-                            </button>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        const enq = viewingEnquiry;
+                                        setViewingEnquiry(null);
+                                        setReturnToCrmView({ tabKey: 'enquiries', record: enq });
+                                        handleEditEnquiry(enq);
+                                    }}
+                                    className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
+                                >
+                                    <Edit3 size={13} />
+                                    <span>Edit</span>
+                                </button>
+                                <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
+                                    Close
+                                </button>
+                            </div>
                             <div className="flex items-center gap-2">
                                 {(viewingEnquiry.status === 'Pending Approval' || viewingEnquiry.soApprovalStatus === 'Pending Approval') && canApprove && (
                                     <>
@@ -2343,7 +2371,14 @@ export default function CustomerCrmPage() {
             {/* ─── Drawer 3: Log / Edit Order Enquiry / NSL ─────────────────── */}
             <SlideOverPanel
                 isOpen={isEnquiryDrawerOpen}
-                onClose={() => { setIsEnquiryDrawerOpen(false); setEditingEnquiry(null); }}
+                onClose={() => {
+                    setIsEnquiryDrawerOpen(false);
+                    setEditingEnquiry(null);
+                    if (returnToCrmView?.tabKey === 'enquiries') {
+                        setViewingEnquiry(returnToCrmView.record);
+                        setReturnToCrmView(null);
+                    }
+                }}
                 title={editingEnquiry ? 'Edit Sales Lead (NSL)' : 'New Sales Lead (NSL)'}
                 subtitle="Capture prospect details, specifications, and follow-ups."
                 widthClass="w-full max-w-full sm:max-w-2xl"
@@ -2556,9 +2591,24 @@ export default function CustomerCrmPage() {
                         </div>
 
                         <div className="p-4 border-t border-border bg-app-bg flex items-center justify-between gap-2 shrink-0">
-                            <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
-                                Close
-                            </button>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        const enq = viewingEnquiry;
+                                        setViewingEnquiry(null);
+                                        setReturnToCrmView({ tabKey: 'enquiries', record: enq });
+                                        handleEditEnquiry(enq);
+                                    }}
+                                    className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
+                                >
+                                    <Edit3 size={13} />
+                                    <span>Edit</span>
+                                </button>
+                                <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
+                                    Close
+                                </button>
+                            </div>
                             <div className="flex items-center gap-2">
                                 {(viewingEnquiry.status === 'Pending Approval' || viewingEnquiry.soApprovalStatus === 'Pending Approval') && canApprove && (
                                     <>
@@ -2828,9 +2878,24 @@ export default function CustomerCrmPage() {
                         </div>
 
                         <div className="p-4 border-t border-border bg-app-bg flex items-center justify-between gap-2 shrink-0">
-                            <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
-                                Close
-                            </button>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        const enq = viewingEnquiry;
+                                        setViewingEnquiry(null);
+                                        setReturnToCrmView({ tabKey: 'enquiries', record: enq });
+                                        handleEditEnquiry(enq);
+                                    }}
+                                    className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
+                                >
+                                    <Edit3 size={13} />
+                                    <span>Edit</span>
+                                </button>
+                                <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
+                                    Close
+                                </button>
+                            </div>
                             <div className="flex items-center gap-2">
                                 {(viewingEnquiry.status === 'Pending Approval' || viewingEnquiry.soApprovalStatus === 'Pending Approval') && canApprove && (
                                     <>
@@ -3252,7 +3317,18 @@ export default function CustomerCrmPage() {
 
                             {/* ── Form Footer ───────────────────────────────────────────── */}
                             <div className="pt-3 border-t border-border flex justify-end gap-3">
-                                <button type="button" onClick={() => { setIsEnquiryDrawerOpen(false); setEditingEnquiry(null); }} className="px-4 py-2 bg-app-bg border border-border text-text-muted hover:text-text-main font-semibold rounded-lg text-xs cursor-pointer">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setIsEnquiryDrawerOpen(false);
+                                        setEditingEnquiry(null);
+                                        if (returnToCrmView?.tabKey === 'enquiries') {
+                                            setViewingEnquiry(returnToCrmView.record);
+                                            setReturnToCrmView(null);
+                                        }
+                                    }}
+                                    className="px-4 py-2 bg-app-bg border border-border text-text-muted hover:text-text-main font-semibold rounded-lg text-xs cursor-pointer"
+                                >
                                     Cancel
                                 </button>
                                 <button type="submit" disabled={isSubmitting} className="px-5 py-2.5 bg-primary hover:bg-primary-hover text-sidebar-bg font-extrabold rounded-lg text-xs transition-all shadow-md flex items-center gap-1.5 cursor-pointer disabled:opacity-50">
@@ -3388,9 +3464,24 @@ export default function CustomerCrmPage() {
                         </div>
 
                         <div className="p-4 border-t border-border bg-app-bg flex items-center justify-between gap-2 shrink-0">
-                            <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
-                                Close
-                            </button>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        const enq = viewingEnquiry;
+                                        setViewingEnquiry(null);
+                                        setReturnToCrmView({ tabKey: 'enquiries', record: enq });
+                                        handleEditEnquiry(enq);
+                                    }}
+                                    className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
+                                >
+                                    <Edit3 size={13} />
+                                    <span>Edit</span>
+                                </button>
+                                <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
+                                    Close
+                                </button>
+                            </div>
                             <div className="flex items-center gap-2">
                                 {(viewingEnquiry.status === 'Pending Approval' || viewingEnquiry.soApprovalStatus === 'Pending Approval') && canApprove && (
                                     <>
@@ -3562,12 +3653,27 @@ export default function CustomerCrmPage() {
                 onClose={() => {
                     setIsComplaintModalOpen(false);
                     setSelectedComplaint(null);
+                    if (returnToCrmView?.tabKey === 'complaints') {
+                        setExternalViewRecord(returnToCrmView.record);
+                        setReturnToCrmView(null);
+                    }
                 }}
                 editData={selectedComplaint}
                 customers={customers}
                 users={users}
-                onSuccess={() => {
+                onSuccess={async () => {
                     setRefreshKey((p) => p + 1);
+                    if (returnToCrmView?.tabKey === 'complaints' && returnToCrmView.record?._id) {
+                        const targetId = returnToCrmView.record._id;
+                        const fallback = returnToCrmView.record;
+                        setReturnToCrmView(null);
+                        try {
+                            const res = await axiosInstance.get(`/crm/complaints/${targetId}`);
+                            setExternalViewRecord(res.data?.data || fallback);
+                        } catch {
+                            setExternalViewRecord(fallback);
+                        }
+                    }
                 }}
             />
             {/* ─── Log Customer Interaction Modal ─────────────────────────────── */}
@@ -3576,6 +3682,10 @@ export default function CustomerCrmPage() {
                 onClose={() => {
                     setIsInteractionModalOpen(false);
                     setSelectedInteraction(null);
+                    if (returnToCrmView?.tabKey === 'follow-ups') {
+                        setExternalViewRecord(returnToCrmView.record);
+                        setReturnToCrmView(null);
+                    }
                 }}
                 editData={selectedInteraction}
                 customers={customers}
@@ -3592,8 +3702,19 @@ export default function CustomerCrmPage() {
                             .catch(() => {});
                     }
                 }}
-                onSuccess={() => {
+                onSuccess={async () => {
                     setRefreshKey((p) => p + 1);
+                    if (returnToCrmView?.tabKey === 'follow-ups' && returnToCrmView.record?._id) {
+                        const targetId = returnToCrmView.record._id;
+                        const fallback = returnToCrmView.record;
+                        setReturnToCrmView(null);
+                        try {
+                            const res = await axiosInstance.get(`/crm/interactions/${targetId}`);
+                            setExternalViewRecord(res.data?.data || fallback);
+                        } catch {
+                            setExternalViewRecord(fallback);
+                        }
+                    }
                 }}
             />
             {/* ─── View Order Enquiry Modal ──────────────────────────────────── */}
@@ -3724,9 +3845,24 @@ export default function CustomerCrmPage() {
                         </div>
 
                         <div className="p-4 border-t border-border bg-app-bg flex items-center justify-between gap-2 shrink-0">
-                            <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
-                                Close
-                            </button>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        const enq = viewingEnquiry;
+                                        setViewingEnquiry(null);
+                                        setReturnToCrmView({ tabKey: 'enquiries', record: enq });
+                                        handleEditEnquiry(enq);
+                                    }}
+                                    className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
+                                >
+                                    <Edit3 size={13} />
+                                    <span>Edit</span>
+                                </button>
+                                <button type="button" onClick={() => setViewingEnquiry(null)} className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer">
+                                    Close
+                                </button>
+                            </div>
                             <div className="flex items-center gap-2">
                                 {(viewingEnquiry.status === 'Pending Approval' || viewingEnquiry.soApprovalStatus === 'Pending Approval') && canApprove && (
                                     <>

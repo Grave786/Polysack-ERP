@@ -161,6 +161,34 @@ export default function MasterDataPage() {
                 { header: 'Machine Name', accessor: 'name', sortable: true },
                 { header: 'Section', accessor: 'section' },
                 {
+                    header: 'Production Stages',
+                    render: (row) => {
+                        const stages = Array.isArray(row.productionStages) ? row.productionStages : [];
+                        if (stages.length === 0) {
+                            return <span className="text-[11px] text-text-muted italic">Unmapped</span>;
+                        }
+                        const labels = {
+                            TAPE_EXTRUSION: 'Tape Extrusion',
+                            CIRCULAR_WEAVING: 'Circular Weaving',
+                            EXTRUSION_LAMINATION: 'Lamination',
+                            FLEXO_PRINTING: 'Flexo Printing',
+                            CUTTING_SEWING: 'Cutting & Sewing',
+                            STITCHING: 'Stitching',
+                            HANDLE_ATTACHMENT: 'Handle',
+                            BALING_PACKING: 'Baling'
+                        };
+                        return (
+                            <div className="flex flex-wrap gap-1 max-w-xs">
+                                {stages.map((st) => (
+                                    <span key={st} className="inline-block bg-primary/10 text-primary border border-primary/20 px-1.5 py-0.5 rounded text-[10px] font-semibold">
+                                        {labels[st] || st}
+                                    </span>
+                                ))}
+                            </div>
+                        );
+                    }
+                },
+                {
                     header: 'Plant Location',
                     render: (row) => row.plantLocation || '-'
                 },

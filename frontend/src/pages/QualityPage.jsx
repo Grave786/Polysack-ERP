@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { Plus, ShieldCheck, ArrowDownLeft, ArrowUpRight, Eye, Pencil } from 'lucide-react';
+import { Plus, ShieldCheck, ArrowDownLeft, ArrowUpRight } from 'lucide-react';
 import TabbedResourcePage from '../components/shared/TabbedResourcePage';
 import CreateQCInspectionModal from '../components/quality/CreateQCInspectionModal';
 import ViewQCInspectionModal from '../components/quality/ViewQCInspectionModal';
+import axiosInstance from '../api/axiosInstance';
 import { useAuthStore } from '../store/authStore';
 import { isTenantAdmin, checkIsSuperAdmin } from '../utils/permissionUtils';
 
@@ -13,8 +14,18 @@ export default function QualityPage() {
     const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
     const [editingQcData, setEditingQcData] = useState(null);
     const [viewingQcData, setViewingQcData] = useState(null);
+    const [returnToQcView, setReturnToQcView] = useState(null);
     const [modalType, setModalType] = useState('INBOUND');
     const [refreshKey, setRefreshKey] = useState(0);
+
+    const handleEditQcFromView = (qc) => {
+        if (!isAdmin || !qc) return;
+        setViewingQcData(null);
+        setReturnToQcView(qc);
+        setEditingQcData(qc);
+        setModalType((qc.inspectionType || 'INBOUND').toUpperCase() === 'OUTBOUND' ? 'OUTBOUND' : 'INBOUND');
+        setIsCreateModalOpen(true);
+    };
 
     const tabs = [
         {
@@ -24,6 +35,7 @@ export default function QualityPage() {
             resourcePath: '/qc-inspections?inspectionType=INBOUND',
             isEditable: false,
             isDeletable: false,
+            onView: (row) => setViewingQcData(row),
             columns: [
                 {
                     header: 'QC CERTIFICATE #',
@@ -112,36 +124,6 @@ export default function QualityPage() {
                             </span>
                         );
                     }
-                },
-                {
-                    header: 'ACTIONS',
-                    render: (row) => (
-                        <div className="flex items-center justify-end">
-                            {isAdmin && (
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        setEditingQcData(row);
-                                        setModalType('INBOUND');
-                                        setIsCreateModalOpen(true);
-                                    }}
-                                    className="text-gray-500 hover:text-amber-600 mr-1.5 cursor-pointer"
-                                    title="Edit QC Inspection (Tenant Admin Only)"
-                                >
-                                    <Pencil size={14} />
-                                </button>
-                            )}
-                            <button
-                                type="button"
-                                onClick={() => setViewingQcData(row)}
-                                className="px-2.5 py-1 bg-app-bg hover:bg-card-bg border border-border text-text-muted hover:text-text-main rounded text-[11px] font-semibold transition-colors cursor-pointer flex items-center gap-1"
-                                title="View QC Certificate & Lab Tests"
-                            >
-                                <Eye size={13} />
-                                <span>View</span>
-                            </button>
-                        </div>
-                    )
                 }
             ]
         },
@@ -152,6 +134,7 @@ export default function QualityPage() {
             resourcePath: '/qc-inspections?inspectionType=OUTBOUND',
             isEditable: false,
             isDeletable: false,
+            onView: (row) => setViewingQcData(row),
             columns: [
                 {
                     header: 'QC CERTIFICATE #',
@@ -240,36 +223,6 @@ export default function QualityPage() {
                             </span>
                         );
                     }
-                },
-                {
-                    header: 'ACTIONS',
-                    render: (row) => (
-                        <div className="flex items-center justify-end">
-                            {isAdmin && (
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        setEditingQcData(row);
-                                        setModalType('OUTBOUND');
-                                        setIsCreateModalOpen(true);
-                                    }}
-                                    className="text-gray-500 hover:text-amber-600 mr-1.5 cursor-pointer"
-                                    title="Edit QC Inspection (Tenant Admin Only)"
-                                >
-                                    <Pencil size={14} />
-                                </button>
-                            )}
-                            <button
-                                type="button"
-                                onClick={() => setViewingQcData(row)}
-                                className="px-2.5 py-1 bg-app-bg hover:bg-card-bg border border-border text-text-muted hover:text-text-main rounded text-[11px] font-semibold transition-colors cursor-pointer flex items-center gap-1"
-                                title="View QC Certificate & Lab Tests"
-                            >
-                                <Eye size={13} />
-                                <span>View</span>
-                            </button>
-                        </div>
-                    )
                 }
             ]
         }
@@ -322,11 +275,27 @@ export default function QualityPage() {
                 onClose={() => {
                     setIsCreateModalOpen(false);
                     setEditingQcData(null);
+                    if (returnToQcView) {
+                        setViewingQcData(returnToQcView);
+                        setReturnToQcView(null);
+                    }
                 }}
-                onSuccess={() => {
+                onSuccess={async () => {
                     setIsCreateModalOpen(false);
+                    const targetId = returnToQcView?._id;
                     setEditingQcData(null);
                     setRefreshKey((prev) => prev + 1);
+                    if (targetId) {
+                        setReturnToQcView(null);
+                        try {
+                            const res = await axiosInstance.get(`/qc-inspections/${targetId}`);
+                            if (res.data?.success && res.data?.data) {
+                                setViewingQcData(res.data.data);
+                            }
+                        } catch {
+                            // Ignore if refresh fetch fails
+                        }
+                    }
                 }}
             />
 
@@ -334,6 +303,8 @@ export default function QualityPage() {
                 isOpen={Boolean(viewingQcData)}
                 inspection={viewingQcData}
                 onClose={() => setViewingQcData(null)}
+                canEdit={isAdmin}
+                onEdit={isAdmin ? handleEditQcFromView : null}
             />
         </>
     );

@@ -1,6 +1,7 @@
-import { useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useState, useEffect } from 'react';
+import { useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { useAuthStore } from '../store/authStore';
+import toast from 'react-hot-toast';
 import {
     Factory,
     Mail,
@@ -24,8 +25,16 @@ import { getFirstPermittedRoute } from '../utils/permissionUtils';
 
 export default function LoginPage() {
     const navigate = useNavigate();
+    const location = useLocation();
     const [searchParams] = useSearchParams();
     const login = useAuthStore((state) => state.login);
+
+    useEffect(() => {
+        if (location.state?.signedOut) {
+            toast.success('You have been signed out', { id: 'signed-out-toast' });
+            navigate('/login', { replace: true, state: {} });
+        }
+    }, [location.state, navigate]);
 
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');

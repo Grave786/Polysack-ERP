@@ -1,10 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { X, Eye, Calendar, Layers, ShieldCheck, Tag, Edit3, Building, MapPin, Hash, CheckCircle2, XCircle, FileText, Download, ZoomIn, Paperclip, FileSpreadsheet, AlertTriangle, Clock } from 'lucide-react';
 import OperatorWiseProductionTracker from '../production/OperatorWiseProductionTracker';
+import WorkOrderMaterialTraceability from '../production/WorkOrderMaterialTraceability';
 import axiosInstance from '../../api/axiosInstance';
 import { useAuthStore } from '../../store/authStore';
 import { formatDate, formatDateTime } from '../../utils/dateUtils';
 import { formatGsmDisplay } from '../../utils/gsmUtils';
+import { formatGsmClean, pluralColour } from '../../utils/workOrderDescriptionHelper';
 
 /**
  * Helper to safely extract value or nested property
@@ -1173,6 +1175,19 @@ const MASTER_SCHEMAS = {
                 {
                     label: 'Job Description (Print Colours)',
                     key: (r) => {
+                        const printing = r.jobSpec?.printing;
+                        if (printing) {
+                            if (printing.category === 'Plain' || printing.printSides === 'NONE') {
+                                return 'Plain / Unprinted';
+                            }
+                            const fList = Array.isArray(printing.frontColourNames) && printing.frontColourNames.length > 0
+                                ? ` (${printing.frontColourNames.join(', ')})`
+                                : '';
+                            const bList = Array.isArray(printing.backColourNames) && printing.backColourNames.length > 0
+                                ? ` (${printing.backColourNames.join(', ')})`
+                                : '';
+                            return `Front: ${printing.frontColoursCount || 0} Col${fList}, Back: ${printing.backColoursCount || 0} Col${bList}`;
+                        }
                         const spec = r.jobOrderDetails?.printSpec;
                         const sides = r.jobOrderDetails?.printSides || spec?.printSides;
                         const f = r.jobOrderDetails?.frontColours !== undefined ? r.jobOrderDetails.frontColours : spec?.frontColours;
@@ -1230,8 +1245,11 @@ const MASTER_SCHEMAS = {
             ]
         },
         {
-            title: 'Raw Material Rolls Used & Traceability',
+            title: 'Material Traceability',
             renderCustom: (record) => {
+                if (record?._id) {
+                    return <WorkOrderMaterialTraceability workOrderId={record._id} />;
+                }
                 const rolls = record.jobOrderDetails?.rolls || [];
                 if (!rolls.length) {
                     return (
@@ -1716,6 +1734,105 @@ const MASTER_SCHEMAS = {
             ]
         },
         {
+            title: 'Job Specification Summary',
+            renderCustom: (r) => {
+                const js = r.jobSpec;
+                if (!js) return null;
+                const p = js.product || {};
+                const f = js.fabric || {};
+                const pr = js.printing || {};
+                const o = js.order || {};
+                const isPlain = pr.category === 'Plain';
+                return (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                        <div className="p-2.5 bg-app-bg border border-border rounded-lg space-y-1">
+                            <div className="text-[10px] font-bold uppercase tracking-wider text-primary">Product</div>
+                            <div><span className="text-text-muted">FG:</span> <strong>{p.code ? `${p.code} - ` : ''}{p.name || '-'}</strong></div>
+                            <div><span className="text-text-muted">Type / Shape:</span> <strong>{[p.bagType, p.shape].filter(Boolean).join(' / ') || '-'}</strong></div>
+                            <div><span className="text-text-muted">Size / GSM / Cap:</span> <strong>{[p.size, p.gsm, p.capacity].filter(Boolean).join(' • ') || '-'}</strong></div>
+                        </div>
+                        <div className="p-2.5 bg-app-bg border border-border rounded-lg space-y-1">
+                            <div className="text-[10px] font-bold uppercase tracking-wider text-primary">Fabric</div>
+                            <div><span className="text-text-muted">Quality:</span> <strong>{f.quality || '-'}</strong></div>
+                            <div><span className="text-text-muted">Lamination:</span> <strong>{f.lamination || '-'}</strong></div>
+                            <div><span className="text-text-muted">Colour:</span> <strong>{f.baseColour || '-'}</strong></div>
+                            <div><span className="text-text-muted">GSM:</span> <strong>{formatGsmClean(f.gsm) || '-'}</strong></div>
+                            <div><span className="text-text-muted">Fabric Size:</span> <strong>{f.fabricSize || '-'}</strong></div>
+                        </div>
+                        <div className="p-2.5 bg-app-bg border border-border rounded-lg space-y-1">
+                            <div className="flex items-center justify-between gap-1">
+                                <span className="text-[10px] font-bold uppercase tracking-wider text-primary">Printing</span>
+                                {pr.differsFromFg && (
+                                    <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                                        Differs from FG
+                                    </span>
+                                )}
+                            </div>
+                            {isPlain ? (
+                                <div className="font-semibold text-text-muted">Plain - no printing</div>
+                            ) : (
+                                <>
+                                    <div><span className="text-text-muted">Category:</span> <strong>{pr.category || 'Print'}</strong></div>
+                                    <div><span className="text-text-muted">Print Sides:</span> <strong>{pr.printSidesLabel || '-'} ({pr.method || 'Flexo'})</strong></div>
+                                    <div><span className="text-text-muted">Front:</span> <strong>{pluralColour(pr.frontColoursCount)}{Array.isArray(pr.frontColourNames) && pr.frontColourNames.length > 0 ? ` - ${pr.frontColourNames.join(', ')}` : ''}</strong></div>
+                                    <div><span className="text-text-muted">Back:</span> <strong>{pluralColour(pr.backColoursCount)}{Array.isArray(pr.backColourNames) && pr.backColourNames.length > 0 ? ` - ${pr.backColourNames.join(', ')}` : ''}</strong></div>
+                                </>
+                            )}
+                        </div>
+                        <div className="p-2.5 bg-app-bg border border-border rounded-lg space-y-1">
+                            <div className="text-[10px] font-bold uppercase tracking-wider text-primary">Order</div>
+                            <div><span className="text-text-muted">Customer / SO:</span> <strong>{o.customerName || '-'} {o.salesOrderNumber ? `(${o.salesOrderNumber})` : ''}</strong></div>
+                            <div><span className="text-text-muted">Qty:</span> <strong>{Number(o.targetBags || 0).toLocaleString('en-IN')} Bags{o.targetKg ? ` (${Number(o.targetKg).toLocaleString('en-IN')} Kg)` : ''}</strong></div>
+                            <div><span className="text-text-muted">Delivery:</span> <strong>{o.expectedDeliveryDate ? formatDate(o.expectedDeliveryDate) : '-'}</strong> ({o.orderConfirmed ? 'Confirmed' : 'Unconfirmed'})</div>
+                        </div>
+                    </div>
+                );
+            }
+        },
+        {
+            title: 'Print, Artwork & Packing Instructions',
+            renderCustom: (r) => {
+                const pi = r.printInstructions || {};
+                const pk = r.packingInstructions || {};
+                const notesTxt = r.remarks || r.description || '';
+                const hasPi = pi.matter || pi.artworkRef || pi.frontShadeRef || pi.backShadeRef || pi.layoutNote || pi.layoutSide;
+                const hasPk = pk.piecesPerBundle || pk.bundlesPerBale || pk.labelMarkingText || pk.specialInstructions;
+                if (!hasPi && !hasPk && !notesTxt && !(r.artworkFiles?.length)) return null;
+                return (
+                    <div className="space-y-2.5 text-xs">
+                        {notesTxt && (
+                            <div className="p-2.5 bg-app-bg border border-border rounded-lg">
+                                <span className="text-[10px] font-bold uppercase text-text-muted block">Notes / Remarks</span>
+                                <span className="text-text-main whitespace-pre-wrap">{notesTxt}</span>
+                            </div>
+                        )}
+                        {hasPi && (
+                            <div className="p-2.5 bg-app-bg border border-border rounded-lg space-y-1">
+                                <span className="text-[10px] font-bold uppercase text-primary block">Print &amp; Artwork Instructions</span>
+                                {pi.matter && <div className="whitespace-pre-wrap"><span className="text-text-muted">Matter:</span> <strong>{pi.matter}</strong></div>}
+                                {(pi.layoutSide || pi.layoutNote) && <div><span className="text-text-muted">Position:</span> <strong>{pi.layoutSide || '-'}</strong> {pi.layoutNote ? `— ${pi.layoutNote}` : ''}</div>}
+                                {(pi.artworkRef || pi.artworkVersion) && <div><span className="text-text-muted">Artwork Ref:</span> <strong className="font-mono">{pi.artworkRef || '-'} {pi.artworkVersion ? `v${pi.artworkVersion}` : ''}</strong></div>}
+                                {(pi.frontShadeRef || pi.backShadeRef) && <div><span className="text-text-muted">Shade Ref:</span> <strong>{[pi.frontShadeRef ? `Front: ${pi.frontShadeRef}` : null, pi.backShadeRef ? `Back: ${pi.backShadeRef}` : null].filter(Boolean).join(' | ')}</strong></div>}
+                                <div><span className="text-text-muted">Approval:</span> <strong>{pi.approvalStatus || 'Pending'}</strong>{pi.approvedBy ? ` by ${pi.approvedBy}` : ''}{pi.approvalDate ? ` on ${formatDate(pi.approvalDate)}` : ''}</div>
+                            </div>
+                        )}
+                        {hasPk && (
+                            <div className="p-2.5 bg-app-bg border border-border rounded-lg space-y-1">
+                                <span className="text-[10px] font-bold uppercase text-primary block">Packing &amp; Special Instructions</span>
+                                <div className="flex flex-wrap gap-4 font-mono">
+                                    {pk.piecesPerBundle && <span>Pcs/Bundle: <strong>{pk.piecesPerBundle}</strong></span>}
+                                    {pk.bundlesPerBale && <span>Bundles/Bale: <strong>{pk.bundlesPerBale}</strong></span>}
+                                    {pk.labelMarkingText && <span className="font-sans">Marking: <strong>{pk.labelMarkingText}</strong></span>}
+                                </div>
+                                {pk.specialInstructions && <div className="whitespace-pre-wrap"><span className="text-text-muted">Special:</span> {pk.specialInstructions}</div>}
+                            </div>
+                        )}
+                        {Array.isArray(r.artworkFiles) && r.artworkFiles.length > 0 && <AttachmentsViewer files={r.artworkFiles} />}
+                    </div>
+                );
+            }
+        },
+        {
             title: 'System Audit',
             fields: [
                 { label: 'Created On', key: 'createdAt', type: 'date' },
@@ -1840,6 +1957,8 @@ export default function DetailViewModal({
     tabKey = '',
     tabLabel = 'Record',
     onEdit = null,
+    canEdit = undefined,
+    editDisabledReason = '',
     resourceType = '',
     type = '',
     endpoint = ''
@@ -2089,17 +2208,24 @@ export default function DetailViewModal({
                     </div>
 
                     <div className="flex items-center gap-2.5">
-                        {onEdit && (
+                        {Boolean(onEdit) && (canEdit !== false || Boolean(editDisabledReason)) && (
                             <button
                                 type="button"
+                                disabled={canEdit === false}
+                                title={canEdit === false ? (editDisabledReason || 'Editing is disabled for this record') : 'Edit'}
                                 onClick={() => {
+                                    if (canEdit === false) return;
                                     onClose();
                                     onEdit(record);
                                 }}
-                                className="flex items-center gap-1.5 px-4 py-2 bg-primary/10 hover:bg-primary/20 text-primary font-bold rounded-lg text-xs transition-colors cursor-pointer"
+                                className={`flex items-center gap-1.5 px-4 py-2 font-bold rounded-lg text-xs transition-colors ${
+                                    canEdit === false
+                                        ? 'bg-amber-500/40 text-white/80 cursor-not-allowed'
+                                        : 'bg-amber-500 hover:bg-amber-600 text-white shadow-xs cursor-pointer'
+                                }`}
                             >
                                 <Edit3 size={14} />
-                                <span>Edit Record</span>
+                                <span>Edit</span>
                             </button>
                         )}
                         <button

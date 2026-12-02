@@ -9,6 +9,15 @@ const axiosInstance = axios.create({
     }
 });
 
+let sessionAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+
+export const cancelAllPendingRequests = () => {
+    if (sessionAbortController) {
+        sessionAbortController.abort();
+        sessionAbortController = new AbortController();
+    }
+};
+
 let is403ToastActive = false;
 const showSingle403Toast = (msg) => {
     if (!is403ToastActive) {
@@ -31,6 +40,9 @@ axiosInstance.interceptors.request.use(
         if (token) {
             config.headers.Authorization = `Bearer ${token}`;
         }
+        if (!config.signal && sessionAbortController) {
+            config.signal = sessionAbortController.signal;
+        }
         return config;
     },
     (error) => {
@@ -42,6 +54,9 @@ axiosInstance.interceptors.request.use(
 axiosInstance.interceptors.response.use(
     (response) => response,
     (error) => {
+        if (axios.isCancel(error) || error.code === 'ERR_CANCELED') {
+            return Promise.reject(error);
+        }
         const status = error.response?.status;
         const errCode = error.response?.data?.code;
         const errorMessage = error.response?.data?.message || 'An error occurred while processing your request.';

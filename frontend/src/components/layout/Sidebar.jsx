@@ -66,7 +66,13 @@ const SIDEBAR_SECTIONS = [
         tenantOnly: true,
         items: [
             { name: 'Attendance & HR', path: '/attendance', icon: UserCheck, module: 'HR' },
-            { name: 'Analytics & Reports', path: '/analytics', icon: BarChart3, module: 'ANALYTICS' },
+            { name: 'Analytics & Reports', path: '/analytics', icon: BarChart3, module: 'ANALYTICS' }
+        ]
+    },
+    {
+        title: 'ADMINISTRATION',
+        tenantOnly: true,
+        items: [
             { name: 'Company Settings', path: '/administration', icon: Settings, module: 'COMPANY_SETTINGS' },
             { name: 'Roles & Permissions', path: '/administration/roles', icon: ShieldCheck, module: 'ROLES' },
             { name: 'User Accounts', path: '/administration/users', icon: Users, module: 'USERS' }

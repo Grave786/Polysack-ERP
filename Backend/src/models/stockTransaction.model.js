@@ -88,6 +88,17 @@ const StockTransactionSchema = new mongoose.Schema({
         type: String,
         trim: true
     },
+    isStockOnlyCorrection: {
+        type: Boolean,
+        default: false
+    },
+    rollAdjustments: [{
+        _id: false,
+        rollId: { type: mongoose.Schema.Types.ObjectId, default: null },
+        source: { type: String, enum: ['GRN', 'MANUAL', 'FABRIC_ROLL', ''], default: '' },
+        rollNo: { type: String, trim: true, default: '' },
+        quantityKg: { type: Number, default: 0 }
+    }],
     performedBy: {
         type: mongoose.Schema.Types.ObjectId,
         ref: 'User',

@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Plus, ShieldCheck, Edit2, Trash2, Lock, RefreshCw, RotateCcw } from 'lucide-react';
+import { Plus, ShieldCheck, Trash2, Lock, RefreshCw, RotateCcw } from 'lucide-react';
 import TabbedResourcePage from '../components/shared/TabbedResourcePage';
 import SlideOverPanel from '../components/shared/SlideOverPanel';
 import axiosInstance from '../api/axiosInstance';
@@ -93,6 +93,8 @@ export default function RolesManagementPage() {
     const [isDrawerOpen, setIsDrawerOpen] = useState(false);
     const [editingRoleId, setEditingRoleId] = useState(null);
     const [refreshKey, setRefreshKey] = useState(0);
+    const [externalViewRecord, setExternalViewRecord] = useState(null);
+    const [returnToViewRole, setReturnToViewRole] = useState(null);
     const [deactivateModal, setDeactivateModal] = useState({ isOpen: false, roleId: null, roleName: '', mode: 'delete' });
 
     // Status filter — drives the ?status= query param sent to the API
@@ -233,7 +235,12 @@ export default function RolesManagementPage() {
     };
 
     // Handle Open Drawer for Edit
-    const handleOpenEdit = (role) => {
+    const handleOpenEdit = (role, fromViewModal = false) => {
+        if (fromViewModal) {
+            setReturnToViewRole(role);
+        } else {
+            setReturnToViewRole(null);
+        }
         setEditingRoleId(role._id);
         setRoleName(role.name || '');
         setRoleDescription(role.description || '');
@@ -368,9 +375,16 @@ export default function RolesManagementPage() {
             }
 
             if (res.data?.success) {
+                const updatedRole = res.data.data;
+                const shouldReopen = Boolean(editingRoleId && returnToViewRole);
                 toast.success(editingRoleId ? 'Role updated successfully!' : 'New role created successfully!');
                 setIsDrawerOpen(false);
                 setRefreshKey((prev) => prev + 1);
+                if (shouldReopen) {
+                    const target = updatedRole || returnToViewRole;
+                    setReturnToViewRole(null);
+                    setTimeout(() => setExternalViewRecord(target), 50);
+                }
             }
         } catch (err) {
             console.error('Error saving role:', err);
@@ -452,15 +466,6 @@ export default function RolesManagementPage() {
                 const isActive = row.isActive !== false;
                 return (
                     <div className="flex items-center gap-2">
-                        <button
-                            type="button"
-                            onClick={() => handleOpenEdit(row)}
-                            className="p-1.5 rounded-md bg-app-bg hover:bg-primary/10 text-text-muted hover:text-primary border border-border transition-colors cursor-pointer"
-                            title="Edit Role & Permission Matrix"
-                        >
-                            <Edit2 size={14} />
-                        </button>
-
                         {isActive ? (
                             <button
                                 type="button"
@@ -532,12 +537,21 @@ export default function RolesManagementPage() {
                 description="Configure tenant RBAC user roles and granular CRUD module permission matrices."
                 tabs={tabs}
                 headerActions={headerButton}
+                onEdit={(rec) => handleOpenEdit(rec, true)}
+                externalViewRecord={externalViewRecord}
+                onClearExternalViewRecord={() => setExternalViewRecord(null)}
             />
 
             {/* SlideOverPanel Drawer for Creating/Editing Role & Permission Matrix */}
             <SlideOverPanel
                 isOpen={isDrawerOpen}
-                onClose={() => setIsDrawerOpen(false)}
+                onClose={() => {
+                    setIsDrawerOpen(false);
+                    if (returnToViewRole) {
+                        setExternalViewRecord(returnToViewRole);
+                        setReturnToViewRole(null);
+                    }
+                }}
                 title={editingRoleId ? 'Edit Role & Permission Matrix' : 'Create Custom RBAC Role'}
                 subtitle="Define role title, description, and assign granular CRUD permissions across modules"
             >
@@ -665,7 +679,13 @@ export default function RolesManagementPage() {
                     <div className="pt-4 border-t border-border flex justify-end gap-3">
                         <button
                             type="button"
-                            onClick={() => setIsDrawerOpen(false)}
+                            onClick={() => {
+                                setIsDrawerOpen(false);
+                                if (returnToViewRole) {
+                                    setExternalViewRecord(returnToViewRole);
+                                    setReturnToViewRole(null);
+                                }
+                            }}
                             className="px-4 py-2 bg-app-bg border border-border text-text-muted hover:text-text-main font-semibold rounded-lg text-xs transition-colors cursor-pointer"
                         >
                             Cancel

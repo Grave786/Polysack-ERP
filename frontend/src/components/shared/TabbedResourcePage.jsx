@@ -428,12 +428,13 @@ export default function TabbedResourcePage({
 
     const closeConfirmModal = () => setConfirmModal({ isOpen: false, title: '', message: '', onConfirm: null });
 
-    // Read-only Detail View Modal State (Eye icon on table rows)
+    // Read-only Detail View Modal State (Row click)
     const [detailModal, setDetailModal] = useState({
         isOpen: false,
         record: null,
         tabKey: ''
     });
+    const [returnToViewRecord, setReturnToViewRecord] = useState(null);
 
     const handleViewRow = (row) => {
         setDetailModal({
@@ -1970,9 +1971,30 @@ export default function TabbedResourcePage({
         }
 
         if (res && res.success) {
+            const savedRecord = res.data || editingItem;
+            const shouldReopenView = Boolean(editingItem?._id && returnToViewRecord);
             setIsDrawerOpen(false);
             setFormData({});
             setEditingItem(null);
+            if (shouldReopenView && savedRecord) {
+                let updatedViewRecord = savedRecord;
+                if (activeTab?.resourcePath && savedRecord._id) {
+                    try {
+                        const freshRes = await axiosInstance.get(`${activeTab.resourcePath}/${savedRecord._id}`);
+                        if (freshRes.data?.success && freshRes.data?.data) {
+                            updatedViewRecord = freshRes.data.data;
+                        }
+                    } catch {
+                        // Fallback to savedRecord
+                    }
+                }
+                setDetailModal({
+                    isOpen: true,
+                    record: updatedViewRecord,
+                    tabKey: activeTabKey
+                });
+                setReturnToViewRecord(null);
+            }
         }
     };
 
@@ -2033,6 +2055,7 @@ export default function TabbedResourcePage({
      * Open Create Drawer and Pre-fill Suggested Code for ALL Entities
      */
     const handleOpenDrawer = () => {
+        setReturnToViewRecord(null);
         setEditingItem(null);
         setBomIngredients([{ rawMaterial: '', quantityPerUnit: '' }]);
         setInks([]);
@@ -2083,7 +2106,7 @@ export default function TabbedResourcePage({
                 .catch(() => {});
         }
 
-        if (activeTab?.isAddable === false || activeTab?.customRender) {
+        if (activeTab?.isAddable === false) {
             if (onAddClick && (activeTabKey === 'work-orders' || activeTabKey === 'stage-monitor')) {
                 onAddClick(activeTabKey);
             }
@@ -2267,6 +2290,47 @@ export default function TabbedResourcePage({
         });
         setInks(Array.isArray(row.inks) ? row.inks : (Array.isArray(row.inksUsed) ? row.inksUsed.map((i) => typeof i === 'string' ? i : (i.color || '')) : []));
         setIsDrawerOpen(true);
+    };
+
+    const handleCloseDrawer = () => {
+        setIsDrawerOpen(false);
+        setFormData({});
+        setEditingItem(null);
+        if (returnToViewRecord) {
+            setDetailModal({
+                isOpen: true,
+                record: returnToViewRecord,
+                tabKey: activeTabKey
+            });
+            setReturnToViewRecord(null);
+        }
+    };
+
+    const handleEditFromViewModal = async (rec) => {
+        if (!rec) return;
+        setDetailModal({ isOpen: false, record: null, tabKey: '' });
+        setReturnToViewRecord(rec);
+
+        let freshRecord = rec;
+        if (activeTab?.resourcePath && rec._id) {
+            try {
+                const res = await axiosInstance.get(`${activeTab.resourcePath}/${rec._id}`);
+                if (res.data?.success && res.data?.data) {
+                    freshRecord = res.data.data;
+                    setReturnToViewRecord(freshRecord);
+                }
+            } catch {
+                // Fallback to current record
+            }
+        }
+
+        if (activeTab?.onEdit) {
+            activeTab.onEdit(freshRecord);
+        } else if (onEdit) {
+            onEdit(freshRecord, activeTabKey);
+        } else {
+            handleEditRow(freshRecord);
+        }
     };
 
     const handleDeleteRow = (row) => {
@@ -3128,6 +3192,51 @@ export default function TabbedResourcePage({
                                 <option value="UNDER_MAINTENANCE">Under Maintenance</option>
                                 <option value="OUT_OF_SERVICE">Out of Service</option>
                             </select>
+                        </div>
+                    </div>
+
+                    <div>
+                        <label className="block text-xs font-bold uppercase tracking-wider text-text-main mb-1">
+                            Applicable Production Stages (Optional)
+                        </label>
+                        <p className="text-[11px] text-text-muted mb-2">
+                            Select which production stages this machine is used for. Leave empty if unassigned.
+                        </p>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                            {[
+                                { key: 'TAPE_EXTRUSION', label: '1. Tape Extrusion' },
+                                { key: 'CIRCULAR_WEAVING', label: '2. Circular Weaving' },
+                                { key: 'EXTRUSION_LAMINATION', label: '3. Lamination' },
+                                { key: 'FLEXO_PRINTING', label: '4. Flexo Printing' },
+                                { key: 'CUTTING_SEWING', label: '5. Cutting & Sewing' },
+                                { key: 'STITCHING', label: '6. Stitching' },
+                                { key: 'HANDLE_ATTACHMENT', label: '7. Handle Attach' },
+                                { key: 'BALING_PACKING', label: '8. Baling & Packing' }
+                            ].map((st) => {
+                                const selectedStages = Array.isArray(formData.productionStages) ? formData.productionStages : [];
+                                const checked = selectedStages.includes(st.key);
+                                return (
+                                    <label
+                                        key={st.key}
+                                        className={`flex items-center gap-1.5 p-2 rounded-md border text-[11px] font-medium cursor-pointer ${
+                                            checked ? 'bg-primary/10 border-primary text-primary font-semibold' : 'bg-card-bg border-border text-text-main'
+                                        }`}
+                                    >
+                                        <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            onChange={(e) => {
+                                                const next = e.target.checked
+                                                    ? [...new Set([...selectedStages, st.key])]
+                                                    : selectedStages.filter((k) => k !== st.key);
+                                                handleInputChange('productionStages', next);
+                                            }}
+                                            className="accent-primary"
+                                        />
+                                        <span className="truncate">{st.label}</span>
+                                    </label>
+                                );
+                            })}
                         </div>
                     </div>
 
@@ -4455,7 +4564,10 @@ export default function TabbedResourcePage({
             );
         }
 
-        // Generic stub
+        // Generic stub (never used for fabric-rolls, which uses FabricRollsRegisterTab)
+        if (key === 'fabric-rolls' || key === 'fabricrolls') {
+            return null;
+        }
         return (
             <div className="space-y-4 font-sans text-xs">
                 <div>
@@ -4639,7 +4751,7 @@ export default function TabbedResourcePage({
                         pagination={pagination}
                         onPageChange={setPage}
                         activeTabLabel={activeTab?.label}
-                        onView={handleViewRow}
+                        onView={activeTab?.onView || handleViewRow}
                         isViewable={activeTab?.isViewable !== false}
                         onEdit={handleEditRow}
                         onDelete={handleDeleteRow}
@@ -4669,7 +4781,7 @@ export default function TabbedResourcePage({
                     {/* Semi-transparent Backdrop Overlay */}
                     <div
                         className="fixed inset-0 bg-black/50 z-40 transition-opacity"
-                        onClick={() => setIsDrawerOpen(false)}
+                        onClick={handleCloseDrawer}
                     />
 
                     {/* Slide-out Drawer Panel (Spacious 680-700px on desktop, responsive 100% full-width on mobile) */}
@@ -4686,7 +4798,7 @@ export default function TabbedResourcePage({
                             </div>
                             <button
                                 type="button"
-                                onClick={() => setIsDrawerOpen(false)}
+                                onClick={handleCloseDrawer}
                                 className="p-1.5 text-sidebar-text hover:text-sidebar-text-active rounded-lg hover:bg-sidebar-hover transition-all cursor-pointer"
                                 title="Close Drawer"
                             >
@@ -4704,7 +4816,7 @@ export default function TabbedResourcePage({
                             <div className="p-4 border-t border-border bg-card-bg flex justify-end gap-3 shrink-0">
                                 <button
                                     type="button"
-                                    onClick={() => setIsDrawerOpen(false)}
+                                    onClick={handleCloseDrawer}
                                     className="bg-card-bg border border-border hover:bg-app-bg text-text-main font-semibold px-4 py-2 rounded-lg text-xs transition-all cursor-pointer"
                                 >
                                     Cancel
@@ -5405,7 +5517,7 @@ export default function TabbedResourcePage({
                 </div>
             )}
 
-            {/* Reusable Master Data Read-Only Detail View Modal (Eye icon) */}
+            {/* Reusable Master Data Read-Only Detail View Modal (Row click) */}
             <DetailViewModal
                 isOpen={detailModal.isOpen}
                 onClose={() => {
@@ -5415,7 +5527,21 @@ export default function TabbedResourcePage({
                 record={detailModal.record}
                 tabKey={detailModal.tabKey}
                 tabLabel={activeTabLabel}
-                onEdit={activeTab?.onEdit ? (rec) => activeTab.onEdit(rec) : (onEdit ? (rec) => onEdit(rec, activeTabKey) : (isCurrentTabEditable ? (rec) => handleEditRow(rec) : null))}
+                canEdit={
+                    typeof activeTab?.canEditRecord === 'function'
+                        ? activeTab.canEditRecord(detailModal.record)
+                        : Boolean(activeTab?.onEdit || onEdit || isCurrentTabEditable)
+                }
+                editDisabledReason={
+                    typeof activeTab?.editDisabledReason === 'function'
+                        ? activeTab.editDisabledReason(detailModal.record)
+                        : (activeTab?.editDisabledReason || '')
+                }
+                onEdit={
+                    (activeTab?.onEdit || onEdit || isCurrentTabEditable)
+                        ? handleEditFromViewModal
+                        : null
+                }
             />
         </div>
     );

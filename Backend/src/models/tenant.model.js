@@ -101,7 +101,23 @@ const TenantSchema = new mongoose.Schema({
         stageConfigs: [{
             stageName: { type: String, required: true },
             isEnabled: { type: Boolean, default: true }
-        }]
+        }],
+        defaultSkippedStages: {
+            type: [{
+                type: String,
+                enum: [
+                    'TAPE_EXTRUSION',
+                    'CIRCULAR_WEAVING',
+                    'EXTRUSION_LAMINATION',
+                    'FLEXO_PRINTING',
+                    'CUTTING_SEWING',
+                    'STITCHING',
+                    'HANDLE_ATTACHMENT',
+                    'BALING_PACKING'
+                ]
+            }],
+            default: []
+        }
     },
     approvalSettings: {
         autoApproveSalesOrdersByApprover: {

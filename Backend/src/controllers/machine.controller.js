@@ -4,6 +4,24 @@ const Employee = require('../models/employee.model');
 const UOM = require('../models/uom.model');
 const Location = require('../models/location.model');
 const { generateCsv, sendCsvResponse } = require('../utils/csvExport');
+const { ALL_STAGE_NAMES } = require('../utils/stageRoutingHelper');
+
+const validateProductionStages = (rawStages) => {
+    if (rawStages === undefined) return { valid: true, value: undefined };
+    if (!Array.isArray(rawStages)) {
+        return { valid: false, message: 'productionStages must be an array of valid stage keys.' };
+    }
+    const cleaned = [];
+    for (const s of rawStages) {
+        const key = String(s || '').trim().toUpperCase();
+        if (!key) continue;
+        if (!ALL_STAGE_NAMES.includes(key)) {
+            return { valid: false, message: `Invalid production stage key '${s}'.` };
+        }
+        if (!cleaned.includes(key)) cleaned.push(key);
+    }
+    return { valid: true, value: cleaned };
+};
 
 /**
  * @desc    Create a new Machine
@@ -27,6 +45,7 @@ const createMachine = async (req, res) => {
             code,
             name,
             section,
+            productionStages,
             plantLocation,
             capacityPerHour,
             capacityUnit,
@@ -138,11 +157,17 @@ const createMachine = async (req, res) => {
             }
         }
 
+        const stageCheck = validateProductionStages(productionStages);
+        if (!stageCheck.valid) {
+            return res.status(400).json({ success: false, message: stageCheck.message });
+        }
+
         // 4. Create Machine
         const machine = new Machine({
             code: formattedCode,
             name: formattedName,
             section: formattedSection,
+            productionStages: stageCheck.value || [],
             plantLocation: resolvedPlantLocation,
             capacityPerHour: capacityPerHour !== undefined ? Number(capacityPerHour) : undefined,
             capacityUnit: capacityUnit || null,
@@ -439,6 +464,7 @@ const updateMachine = async (req, res) => {
             code,
             name,
             section,
+            productionStages,
             plantLocation,
             capacityPerHour,
             capacityUnit,
@@ -459,6 +485,14 @@ const updateMachine = async (req, res) => {
                 });
             }
             machine.efficiency = effNum;
+        }
+
+        if (productionStages !== undefined) {
+            const stageCheck = validateProductionStages(productionStages);
+            if (!stageCheck.valid) {
+                return res.status(400).json({ success: false, message: stageCheck.message });
+            }
+            machine.productionStages = stageCheck.value || [];
         }
 
         if (code) {

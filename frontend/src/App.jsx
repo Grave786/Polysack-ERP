@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
-import { useAuthStore } from './store/authStore';
+import { Routes, Route, Navigate, useNavigate } from 'react-router-dom';
+import { useAuthStore, LOGOUT_BROADCAST_KEY, LOGOUT_BROADCAST_CHANNEL } from './store/authStore';
 import { getFirstPermittedRoute, checkIsSuperAdmin } from './utils/permissionUtils';
 import ProtectedRoute from './components/ProtectedRoute';
 import DashboardLayout from './components/layout/DashboardLayout';
@@ -75,12 +75,52 @@ function TenantRolesRoute() {
 }
 
 export default function App() {
+    const navigate = useNavigate();
     const checkAuth = useAuthStore((state) => state.checkAuth);
     const isLoading = useAuthStore((state) => state.isLoading);
 
     useEffect(() => {
         checkAuth();
     }, [checkAuth]);
+
+    useEffect(() => {
+        const handleCrossTabLogout = () => {
+            useAuthStore.getState().logout({ silent: true, fromBroadcast: true });
+            navigate('/login', { replace: true, state: { signedOut: true } });
+        };
+
+        const onStorage = (e) => {
+            if (e.key === LOGOUT_BROADCAST_KEY && e.newValue) {
+                handleCrossTabLogout();
+            }
+        };
+        window.addEventListener('storage', onStorage);
+
+        let bc = null;
+        if (typeof BroadcastChannel !== 'undefined') {
+            try {
+                bc = new BroadcastChannel(LOGOUT_BROADCAST_CHANNEL);
+                bc.onmessage = (msg) => {
+                    if (msg?.data?.type === 'LOGOUT') {
+                        handleCrossTabLogout();
+                    }
+                };
+            } catch {
+                // Ignore BroadcastChannel errors
+            }
+        }
+
+        return () => {
+            window.removeEventListener('storage', onStorage);
+            if (bc) {
+                try {
+                    bc.close();
+                } catch {
+                    // Ignore
+                }
+            }
+        };
+    }, [navigate]);
 
     if (isLoading) {
         return (

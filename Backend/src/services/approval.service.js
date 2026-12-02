@@ -223,8 +223,37 @@ const approvalRegistry = {
                 }
 
                 const numTargetQty = Number(workOrder.targetPcs ?? workOrder.targetQuantity ?? 0);
-                for (const item of (activeBom.items || [])) {
-                    const requiredQty = Number(item.quantityPerUnit || 0) * numTargetQty;
+                const {
+                    isRegisterTrackedRollEntry,
+                    createWoIssueMovementsCore
+                } = require('./rollMovement.service');
+                const woRolls = workOrder.jobOrderDetails?.rolls || [];
+                const registerRolls = woRolls.filter((r) => isRegisterTrackedRollEntry(r));
+                const issuedRollTotalKg = Number(registerRolls.reduce((sum, r) => sum + Number(r.consumedWeightKg ?? r.netWeight ?? r.totalQuantityKg ?? 0), 0).toFixed(3));
+                const primaryMatEntry = (workOrder.materials || []).find((m) => m.role === 'PRIMARY_FABRIC') || (workOrder.materials || [])[0] || null;
+                const primaryRmId = primaryMatEntry?.rawMaterial ? String(primaryMatEntry.rawMaterial) : null;
+
+                const consumptionItems = (Array.isArray(workOrder.materials) && workOrder.materials.length > 0)
+                    ? workOrder.materials.map((m) => {
+                        const isPrimary = m.role === 'PRIMARY_FABRIC' || (primaryRmId && String(m.rawMaterial) === primaryRmId);
+                        const bomQty = Number(m.requiredQty || 0) > 0
+                            ? Number(m.requiredQty)
+                            : Number(m.qtyPerBag || 0) * numTargetQty;
+                        return {
+                            rawMaterial: m.rawMaterial,
+                            requiredQty: (isPrimary && issuedRollTotalKg > 0) ? issuedRollTotalKg : bomQty
+                        };
+                    })
+                    : (activeBom.items || []).map((item, idx) => {
+                        const bomQty = Number(item.quantityPerUnit || 0) * numTargetQty;
+                        return {
+                            rawMaterial: item.rawMaterial,
+                            requiredQty: (idx === 0 && issuedRollTotalKg > 0) ? issuedRollTotalKg : bomQty
+                        };
+                    });
+
+                for (const item of consumptionItems) {
+                    const requiredQty = Number(item.requiredQty || 0);
                     if (requiredQty > 0) {
                         await executeStockTransactionCore({
                             tenantId,
@@ -238,6 +267,13 @@ const approvalRegistry = {
                         }, sessionOption);
                     }
                 }
+
+                await createWoIssueMovementsCore({
+                    tenantId,
+                    workOrder,
+                    userId: approval.decidedBy,
+                    sessionOption
+                });
 
                 const now = approval.decidedAt || new Date();
                 const hasActiveStage = (workOrder.stages || []).some((s) => s.status === 'ACTIVE' || s.status === 'COMPLETED');
@@ -973,11 +1009,21 @@ const createWorkOrderApprovalRequest = async (woDoc, creatorUser) => {
             : `${targetBags.toLocaleString('en-IN')} Bags`;
         const dueDate = populatedWo?.jobOrderDetails?.expectedDeliveryDate || populatedWo?.salesOrder?.deliveryDue;
         const duePart = dueDate ? `Due ${new Date(dueDate).toLocaleDateString('en-GB')}` : '';
+        const { STAGE_DISPLAY_NAMES } = require('../utils/stageRoutingHelper');
+        const woStages = Array.isArray(populatedWo?.stages) ? populatedWo.stages : [];
+        const firstNonSkipped = woStages.find((s) => s.status !== 'SKIPPED');
+        const startStageKey = populatedWo?.startStage || firstNonSkipped?.stageName || '';
+        const startStageLabel = STAGE_DISPLAY_NAMES[startStageKey] || startStageKey;
+        const woSkipped = woStages.filter((s) => s.status === 'SKIPPED').map((s) => STAGE_DISPLAY_NAMES[s.stageName] || s.stageName);
+        const routingPart = startStageLabel
+            ? `Start: ${startStageLabel}${woSkipped.length > 0 ? ` (Skipped: ${woSkipped.join(', ')})` : ''}`
+            : null;
         const summary = [
             custName,
             fgName,
             soNum ? `SO: ${soNum}` : null,
             qtyPart,
+            routingPart,
             populatedWo?.priority || woDoc.priority || 'MEDIUM',
             duePart || null
         ].filter(Boolean).join(' | ');

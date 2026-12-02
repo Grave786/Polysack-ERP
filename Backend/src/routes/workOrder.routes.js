@@ -13,7 +13,13 @@ const {
     getAvailableRolls,
     getRollsTraceability,
     skipStage,
-    unskipStage
+    unskipStage,
+    getWoRollReconciliation,
+    saveWoRollReconciliationEndpoint,
+    editRollMovementEndpoint,
+    voidRollMovementEndpoint,
+    getWoMaterialTraceability,
+    getRollLifecycleEndpoint
 } = require('../controllers/workOrder.controller');
 const {
     createProductionLog,
@@ -35,6 +41,13 @@ router.use(checkTenantModule('PRODUCTION'));
  */
 router.get('/:woId/production-summary', authenticate, checkPermission('PRODUCTION', 'READ'), getWorkOrderOverallProductionSummary);
 router.get('/:woId/overall-summary', authenticate, checkPermission('PRODUCTION', 'READ'), getWorkOrderOverallProductionSummary);
+
+router.get('/:woId/material-traceability', authenticate, checkPermission('PRODUCTION', 'READ'), getWoMaterialTraceability);
+router.get('/rolls/:rollId/lifecycle', authenticate, checkPermission('PRODUCTION', 'READ'), getRollLifecycleEndpoint);
+router.get('/:woId/roll-reconciliation', authenticate, checkPermission('PRODUCTION', 'READ'), getWoRollReconciliation);
+router.post('/:woId/roll-reconciliation', authenticate, checkPermission('PRODUCTION', 'UPDATE'), saveWoRollReconciliationEndpoint);
+router.put('/:woId/roll-movements/:movementId', authenticate, requireTenantAdmin, editRollMovementEndpoint);
+router.delete('/:woId/roll-movements/:movementId', authenticate, requireTenantAdmin, voidRollMovementEndpoint);
 
 /**
  * @route   POST /api/work-orders/:woId/stages/:stageId/logs

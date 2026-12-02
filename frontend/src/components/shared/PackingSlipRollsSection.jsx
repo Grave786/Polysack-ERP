@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { Plus, Trash2, Layers, AlertCircle, Search, ChevronDown, X, Loader2 } from 'lucide-react';
 import axiosInstance from '../../api/axiosInstance';
 import { resolveBagWeightSpec } from '../../utils/bagWeightHelper';
+import { formatDate } from '../../utils/dateUtils';
 
 /**
  * Empty roll template
@@ -31,15 +32,27 @@ function SearchableRollPicker({
     required,
     onSelectRoll,
     onClearRoll,
-    availableRolls = []
+    availableRolls = [],
+    rawMaterialId = null,
+    rawMaterialLabel = '',
+    sortBy = 'width_fifo',
+    allSelectedRolls = []
 }) {
     const [isOpen, setIsOpen] = useState(false);
     const [searchQuery, setSearchQuery] = useState('');
     const [inputValue, setInputValue] = useState(roll.rollNumber || roll.rollNo || '');
     const [options, setOptions] = useState([]);
+    const [counts, setCounts] = useState({ inStock: 0, lowStock: 0, outOfStock: 0, total: 0, otherMaterialsCount: 0 });
+    const [showingOtherMaterials, setShowingOtherMaterials] = useState(false);
+    const [hideOutOfStock, setHideOutOfStock] = useState(false);
+    const [includeOtherMaterials, setIncludeOtherMaterials] = useState(false);
     const [isLoading, setIsLoading] = useState(false);
     const containerRef = useRef(null);
     const inputRef = useRef(null);
+
+    useEffect(() => {
+        setIncludeOtherMaterials(false);
+    }, [rawMaterialId]);
 
     // Sync input value with current roll
     useEffect(() => {
@@ -65,31 +78,45 @@ function SearchableRollPicker({
 
         if (availableRolls && availableRolls.length > 0) {
             const q = searchQuery.trim().toLowerCase();
-            if (!q) {
-                setOptions(availableRolls.slice(0, 20));
-            } else {
-                const terms = q.split(/\s+/).filter(Boolean);
-                const filtered = availableRolls.filter((r) => {
+            const filtered = q
+                ? availableRolls.filter((r) => {
+                    const terms = q.split(/\s+/).filter(Boolean);
                     const combined = `${r.rollNo || r.rollNumber || ''} ${r.materialName || ''} ${r.color || ''} ${r.materialQualityFabric || ''} ${r.laminationType || ''} ${r.fabricGrammage || ''} ${r.fabricAverage != null ? `${r.fabricAverage} gsm ${r.fabricAverage}` : ''} ${r.width != null ? `${r.width} inch ${r.width}" ${r.width}` : ''} ${r.grossWeight != null ? `${r.grossWeight} kg ${r.grossWeight}` : ''} ${r.grnNumber || ''}`.toLowerCase();
                     return terms.every((t) => combined.includes(t));
-                });
-                setOptions(filtered.slice(0, 20));
-            }
+                })
+                : availableRolls;
+            const visible = hideOutOfStock
+                ? filtered.filter((r) => r.stockStatus !== 'OUT_OF_STOCK' && r.stockStatus !== 'DAMAGED')
+                : filtered;
+            setOptions(visible.slice(0, 30));
             return;
         }
 
         setIsLoading(true);
         const timer = setTimeout(async () => {
             try {
-                const params = { limit: 20 };
+                const params = { limit: 50, sortBy };
+                if (rawMaterialId) {
+                    params.rawMaterialId = rawMaterialId;
+                }
+                if (hideOutOfStock) {
+                    params.hideOutOfStock = true;
+                }
+                if (includeOtherMaterials) {
+                    params.includeOtherMaterials = true;
+                }
                 if (searchQuery.trim()) {
                     params.search = searchQuery.trim();
                 }
                 const res = await axiosInstance.get('/work-orders/available-rolls', { params });
                 if (res.data?.success && Array.isArray(res.data?.data)) {
                     setOptions(res.data.data);
+                    setCounts(res.data?.counts || { inStock: 0, lowStock: 0, outOfStock: 0, total: res.data.data.length, otherMaterialsCount: 0 });
+                    setShowingOtherMaterials(Boolean(res.data?.showingOtherMaterials));
                 } else {
                     setOptions([]);
+                    setCounts({ inStock: 0, lowStock: 0, outOfStock: 0, total: 0, otherMaterialsCount: 0 });
+                    setShowingOtherMaterials(false);
                 }
             } catch (err) {
                 console.error('Failed to fetch available rolls:', err);
@@ -97,10 +124,10 @@ function SearchableRollPicker({
             } finally {
                 setIsLoading(false);
             }
-        }, 250);
+        }, 200);
 
         return () => clearTimeout(timer);
-    }, [isOpen, searchQuery, availableRolls]);
+    }, [isOpen, searchQuery, availableRolls, rawMaterialId, sortBy, hideOutOfStock, includeOtherMaterials]);
 
     const handleFocus = (e) => {
         setIsOpen(true);
@@ -116,11 +143,37 @@ function SearchableRollPicker({
     };
 
     const handleSelectOption = (item) => {
+        if (item.stockStatus === 'OUT_OF_STOCK' || item.stockStatus === 'DAMAGED') {
+            return;
+        }
         const rNo = item.rollNo || item.rollNumber || '';
+        const selectedIds = new Set(
+            (allSelectedRolls || [])
+                .filter((_, i) => i !== idx)
+                .map((r) => String(r.rollId || r._id || ''))
+                .filter(Boolean)
+        );
+        const itemWidth = item.width != null ? Number(item.width) : null;
+        const itemTime = item.receivedDate ? new Date(item.receivedDate).getTime() : Number.MAX_SAFE_INTEGER;
+        const olderUnpicked = options.find((other) => {
+            if (other.stockStatus === 'OUT_OF_STOCK' || other.stockStatus === 'DAMAGED') return false;
+            if (String(other._id) === String(item._id)) return false;
+            if (selectedIds.has(String(other._id))) return false;
+            if (itemWidth !== null && (other.width == null || Number(other.width) !== itemWidth)) return false;
+            const otherTime = other.receivedDate ? new Date(other.receivedDate).getTime() : Number.MAX_SAFE_INTEGER;
+            if (otherTime < itemTime) return true;
+            if (otherTime === itemTime && (other.pickOrder || 9999) < (item.pickOrder || 9999)) return true;
+            return false;
+        });
+
         setInputValue(rNo);
         setSearchQuery('');
         setIsOpen(false);
-        onSelectRoll(idx, item);
+        onSelectRoll(idx, {
+            ...item,
+            fifoOverride: Boolean(olderUnpicked),
+            olderRollInStock: olderUnpicked ? (olderUnpicked.rollNo || olderUnpicked.rollNumber || '') : ''
+        });
     };
 
     const handleClear = (e) => {
@@ -132,6 +185,21 @@ function SearchableRollPicker({
     };
 
     const hasSelection = Boolean(roll.rollId || roll.rollNumber || roll.rollNo);
+
+    const getStatusBadge = (item) => {
+        switch (item.stockStatus) {
+            case 'IN_STOCK':
+                return { label: 'In stock', cls: 'text-emerald-700 dark:text-emerald-400 bg-emerald-500/15 border-emerald-500/30' };
+            case 'LOW_STOCK':
+                return { label: 'Low stock', cls: 'text-amber-700 dark:text-amber-400 bg-amber-500/15 border-amber-500/30' };
+            case 'OUT_OF_STOCK':
+                return { label: 'Out of stock', cls: 'text-rose-700 dark:text-rose-400 bg-rose-500/15 border-rose-500/30' };
+            case 'DAMAGED':
+                return { label: 'Damaged', cls: 'text-slate-700 dark:text-slate-300 bg-slate-500/15 border-slate-500/30' };
+            default:
+                return { label: 'In stock', cls: 'text-emerald-700 dark:text-emerald-400 bg-emerald-500/15 border-emerald-500/30' };
+        }
+    };
 
     return (
         <div className="relative w-full" ref={containerRef}>
@@ -180,25 +248,94 @@ function SearchableRollPicker({
 
             {/* Dropdown Options List */}
             {isOpen && (
-                <div className="absolute left-0 top-full mt-1 w-72 sm:w-84 max-w-[90vw] bg-card-bg border border-border rounded-lg shadow-2xl z-50 overflow-hidden font-sans animate-in fade-in zoom-in-95 duration-100">
-                    <div className="px-2.5 py-1.5 border-b border-border bg-app-bg/60 flex items-center justify-between text-[10px] font-bold text-text-muted uppercase tracking-wider">
-                        <span>Available Inventory Rolls</span>
-                        <span>{isLoading ? 'Searching...' : `${options.length} rolls`}</span>
+                <div className="absolute left-0 top-full mt-1 w-80 sm:w-96 max-w-[92vw] bg-card-bg border border-border rounded-lg shadow-2xl z-50 overflow-hidden font-sans animate-in fade-in zoom-in-95 duration-100">
+                    <div className="px-2.5 py-1.5 border-b border-border bg-app-bg/70 space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-[10px] font-bold text-text-main">
+                            <span className="truncate">
+                                {rawMaterialId
+                                    ? `Rolls for ${rawMaterialLabel || 'Selected Fabric'}`
+                                    : 'Select primary raw material first'}
+                            </span>
+                            <button
+                                type="button"
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    setHideOutOfStock((prev) => !prev);
+                                }}
+                                className={`shrink-0 px-1.5 py-0.5 rounded border text-[9.5px] font-semibold transition-colors cursor-pointer ${
+                                    hideOutOfStock
+                                        ? 'bg-primary text-sidebar-bg border-primary'
+                                        : 'bg-card-bg text-text-muted border-border hover:border-primary/50'
+                                }`}
+                            >
+                                {hideOutOfStock ? 'Hiding out of stock' : 'Hide out of stock'}
+                            </button>
+                        </div>
+                        <div className="text-[9.5px] text-text-muted flex items-center justify-between">
+                            <span>
+                                {isLoading
+                                    ? 'Searching rolls...'
+                                    : `${counts.inStock} in stock, ${counts.lowStock} low, ${counts.outOfStock} out of stock`}
+                            </span>
+                            {showingOtherMaterials && (
+                                <button
+                                    type="button"
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        setIncludeOtherMaterials(false);
+                                    }}
+                                    className="text-primary hover:underline font-semibold cursor-pointer"
+                                >
+                                    Selected fabric only
+                                </button>
+                            )}
+                        </div>
                     </div>
 
-                    <ul className="max-h-56 overflow-y-auto divide-y divide-border/50 text-xs">
+                    <ul className="max-h-60 overflow-y-auto divide-y divide-border/50 text-xs">
                         {isLoading && options.length === 0 ? (
                             <li className="p-4 text-center text-text-muted text-[11px] flex items-center justify-center gap-2">
                                 <Loader2 size={14} className="animate-spin text-primary" />
-                                <span>Searching available rolls...</span>
+                                <span>Searching rolls...</span>
                             </li>
                         ) : options.length === 0 ? (
-                            <li className="p-4 text-center text-text-muted text-[11px]">
-                                {searchQuery ? `No available rolls match "${searchQuery}"` : 'No available rolls found with stock > 0'}
+                            <li className="p-4 text-center text-text-muted text-[11px] space-y-2">
+                                <div>
+                                    {!rawMaterialId
+                                        ? 'Select the primary raw material first, or search by roll number.'
+                                        : searchQuery
+                                            ? `No rolls match "${searchQuery}" for ${rawMaterialLabel || 'selected fabric'}.`
+                                            : `No rolls recorded for ${rawMaterialLabel || 'selected fabric'}.`}
+                                </div>
+                                {rawMaterialId && counts.otherMaterialsCount > 0 && !includeOtherMaterials && (
+                                    <div className="space-y-1">
+                                        <p className="text-[10px] text-text-muted/90">
+                                            {counts.otherMaterialsCount} roll{counts.otherMaterialsCount === 1 ? '' : 's'} of other materials exist.
+                                        </p>
+                                        <button
+                                            type="button"
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                setIncludeOtherMaterials(true);
+                                            }}
+                                            className="px-2.5 py-1 bg-primary/10 hover:bg-primary/20 text-primary border border-primary/30 rounded text-[10.5px] font-bold cursor-pointer"
+                                        >
+                                            Show rolls of other materials
+                                        </button>
+                                    </div>
+                                )}
                             </li>
                         ) : (
                             options.map((item) => {
                                 const isCurrent = String(roll.rollId || roll._id) === String(item._id);
+                                const isDisabled = item.stockStatus === 'OUT_OF_STOCK' || item.stockStatus === 'DAMAGED';
+                                const statusBadge = getStatusBadge(item);
+                                const isDifferentMaterial = Boolean(
+                                    showingOtherMaterials &&
+                                    rawMaterialId &&
+                                    Array.isArray(item.rawMaterialIds) &&
+                                    !item.rawMaterialIds.includes(String(rawMaterialId))
+                                );
                                 const specParts = [
                                     item.materialName,
                                     item.color,
@@ -212,23 +349,48 @@ function SearchableRollPicker({
                                     <li
                                         key={item._id}
                                         onClick={() => handleSelectOption(item)}
-                                        className={`p-2 hover:bg-primary/10 transition-colors cursor-pointer flex flex-col gap-0.5 ${
+                                        title={isDisabled ? (item.statusReason || 'Roll cannot be issued') : undefined}
+                                        className={`p-2 transition-colors flex flex-col gap-0.5 ${
+                                            isDisabled
+                                                ? 'opacity-55 cursor-not-allowed bg-app-bg/40'
+                                                : 'hover:bg-primary/10 cursor-pointer'
+                                        } ${
                                             isCurrent ? 'bg-primary/15 border-l-2 border-primary' : ''
                                         }`}
                                     >
                                         <div className="flex items-center justify-between gap-2">
-                                            <div className="flex items-center gap-1.5 min-w-0">
+                                            <div className="flex items-center gap-1 min-w-0 flex-wrap">
+                                                {item.pickOrder && (
+                                                    <span className="text-[9px] font-mono font-extrabold bg-slate-200 dark:bg-slate-700 text-text-main px-1.5 py-0.2 rounded shrink-0">
+                                                        #{item.pickOrder}
+                                                    </span>
+                                                )}
                                                 <span className="font-mono font-bold text-text-main text-xs truncate">
                                                     {item.rollNo || item.rollNumber}
                                                 </span>
+                                                <span className={`text-[9px] font-bold px-1.5 py-0.2 rounded border shrink-0 ${statusBadge.cls}`}>
+                                                    {statusBadge.label}
+                                                </span>
+                                                {item.lengthNotRecorded && (
+                                                    <span className="text-[9px] font-semibold px-1.5 py-0.2 rounded bg-slate-200/80 dark:bg-slate-700/80 text-text-muted shrink-0">
+                                                        Length not recorded
+                                                    </span>
+                                                )}
+                                                {isDifferentMaterial && (
+                                                    <span className="text-[9px] font-semibold px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-700 dark:text-amber-400 shrink-0">
+                                                        Different from selected fabric
+                                                    </span>
+                                                )}
                                                 {isCurrent && (
                                                     <span className="text-[9px] bg-primary text-sidebar-bg font-extrabold px-1.5 py-0.2 rounded shrink-0">
                                                         SELECTED
                                                     </span>
                                                 )}
                                             </div>
-                                            <span className="shrink-0 text-[10px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded">
-                                                Avail: {Number(item.remainingMeters).toLocaleString('en-IN')}m
+                                            <span className="shrink-0 text-[10px] font-bold text-text-main bg-app-bg px-1.5 py-0.5 rounded border border-border/60">
+                                                {item.lengthNotRecorded
+                                                    ? `${Number(item.remainingWeightKg || 0).toLocaleString('en-IN')} Kg`
+                                                    : `${Number(item.remainingMeters || 0).toLocaleString('en-IN')}m • ${Number(item.remainingWeightKg || 0).toLocaleString('en-IN')} Kg`}
                                             </span>
                                         </div>
 
@@ -236,12 +398,22 @@ function SearchableRollPicker({
                                             {specParts.length > 0 ? specParts.join(' • ') : 'Standard Fabric Roll'}
                                         </div>
 
-                                        {(item.grossWeight != null || item.usedMeters > 0 || item.grnNumber) && (
-                                            <div className="text-[9px] text-text-muted/75 flex items-center gap-2 flex-wrap">
-                                                {item.grossWeight != null && <span>GW: {item.grossWeight} kg</span>}
-                                                {item.width != null && <span>W: {item.width}"</span>}
-                                                {item.usedMeters > 0 && <span>Used: {item.usedMeters}m</span>}
-                                                {item.grnNumber && <span>GRN: {item.grnNumber}</span>}
+                                        <div className="text-[9px] text-text-muted/85 flex items-center gap-2 flex-wrap font-mono">
+                                            {item.width != null && <span>W: {item.width}"</span>}
+                                            {item.netWeight != null && <span>NW: {item.netWeight} kg</span>}
+                                            {item.grnNumber && <span>GRN: {item.grnNumber}</span>}
+                                            {item.receivedDate && <span>Rcvd: {formatDate(item.receivedDate)}</span>}
+                                            {item.daysInStock !== undefined && <span>({item.daysInStock}d)</span>}
+                                        </div>
+
+                                        {isDisabled && item.statusReason && (
+                                            <div className="text-[9.5px] text-rose-600 dark:text-rose-400 font-medium">
+                                                {item.statusReason}
+                                            </div>
+                                        )}
+                                        {!isDisabled && item.returnedFromNote && (
+                                            <div className="text-[9.5px] text-blue-600 dark:text-blue-400 font-medium">
+                                                {item.returnedFromNote}
                                             </div>
                                         )}
                                     </li>
@@ -265,10 +437,13 @@ export default function PackingSlipRollsSection({
     availableRolls = [],
     allowRollSelection = false,
     selectedFinishedGood = null,
+    rawMaterialId = null,
+    rawMaterialLabel = '',
     title = 'Packing Slip & Roll Specifications',
     subtitle = 'Inward roll specifications from paper packing list',
     required = false
 }) {
+    const [sortBy, setSortBy] = useState('width_fifo');
     const computeRollQtyPcs = (rollObj) => {
         if (!selectedFinishedGood) return '';
         const spec = resolveBagWeightSpec(selectedFinishedGood);
@@ -292,29 +467,41 @@ export default function PackingSlipRollsSection({
     const handleSelectAvailableRoll = (idx, selectedRoll) => {
         const updated = rolls.map((roll, i) => {
             if (i !== idx) return roll;
-            return {
+            const lenNotRecorded = Boolean(selectedRoll.lengthNotRecorded);
+            const initMeters = lenNotRecorded ? '' : (selectedRoll.remainingMeters ?? '');
+            const initKg = selectedRoll.remainingWeightKg != null && Number(selectedRoll.remainingWeightKg) > 0
+                ? selectedRoll.remainingWeightKg
+                : (selectedRoll.netWeight != null ? selectedRoll.netWeight : roll.netWeight);
+            const nextRoll = {
                 ...roll,
                 _id: selectedRoll._id,
                 rollId: selectedRoll._id,
+                sourceRoll: { id: selectedRoll._id, source: selectedRoll.source || 'GRN' },
                 rollNo: selectedRoll.rollNo,
                 rollNumber: selectedRoll.rollNo,
                 materialName: selectedRoll.materialName || '',
+                stockStatus: selectedRoll.stockStatus || 'IN_STOCK',
+                statusReason: selectedRoll.statusReason || '',
+                lengthNotRecorded: lenNotRecorded,
                 remainingMeters: selectedRoll.remainingMeters,
+                remainingWeightKg: selectedRoll.remainingWeightKg,
                 usedMeters: selectedRoll.usedMeters,
-                fabricLength: selectedRoll.remainingMeters,
-                length: selectedRoll.remainingMeters,
+                fabricLength: initMeters,
+                length: initMeters,
                 width: selectedRoll.width != null ? selectedRoll.width : roll.width,
                 grossWeight: selectedRoll.grossWeight != null ? selectedRoll.grossWeight : roll.grossWeight,
-                netWeight: selectedRoll.netWeight != null ? selectedRoll.netWeight : roll.netWeight,
+                netWeight: initKg,
                 fabricAverage: selectedRoll.fabricAverage != null ? selectedRoll.fabricAverage : roll.fabricAverage,
-                totalQuantityKg: selectedRoll.totalQuantityKg != null ? selectedRoll.totalQuantityKg : roll.totalQuantityKg,
-                totalQuantityPcs: selectedFinishedGood
-                    ? computeRollQtyPcs(selectedRoll)
-                    : (selectedRoll.totalQuantityPcs != null ? selectedRoll.totalQuantityPcs : roll.totalQuantityPcs),
-                qtyPcs: selectedFinishedGood
-                    ? computeRollQtyPcs(selectedRoll)
-                    : (selectedRoll.totalQuantityPcs != null ? selectedRoll.totalQuantityPcs : roll.qtyPcs)
+                totalQuantityKg: initKg != null ? initKg : (selectedRoll.totalQuantityKg != null ? selectedRoll.totalQuantityKg : roll.totalQuantityKg),
+                fifoOverride: Boolean(selectedRoll.fifoOverride),
+                olderRollInStock: selectedRoll.olderRollInStock || ''
             };
+            const computedPcs = selectedFinishedGood
+                ? computeRollQtyPcs(nextRoll)
+                : (selectedRoll.totalQuantityPcs != null ? selectedRoll.totalQuantityPcs : roll.totalQuantityPcs);
+            nextRoll.totalQuantityPcs = computedPcs;
+            nextRoll.qtyPcs = computedPcs;
+            return nextRoll;
         });
         onChange(updated);
     };
@@ -326,10 +513,15 @@ export default function PackingSlipRollsSection({
                 ...roll,
                 _id: undefined,
                 rollId: '',
+                sourceRoll: undefined,
                 rollNo: '',
                 rollNumber: '',
                 materialName: '',
+                stockStatus: '',
+                statusReason: '',
+                lengthNotRecorded: false,
                 remainingMeters: '',
+                remainingWeightKg: '',
                 usedMeters: '',
                 fabricLength: '',
                 length: ''
@@ -348,22 +540,32 @@ export default function PackingSlipRollsSection({
     const handleRollChange = (index, field, value) => {
         const updated = rolls.map((roll, idx) => {
             if (idx !== index) return roll;
+            let nextValue = value;
+            if (roll.rollId && nextValue !== '' && !isNaN(Number(nextValue))) {
+                const numVal = Number(nextValue);
+                if ((field === 'fabricLength' || field === 'length') && !roll.lengthNotRecorded && roll.remainingMeters != null && numVal > Number(roll.remainingMeters)) {
+                    nextValue = String(roll.remainingMeters);
+                }
+                if ((field === 'netWeight' || field === 'qtyKgs' || field === 'totalQuantityKg') && roll.remainingWeightKg != null && Number(roll.remainingWeightKg) > 0 && numVal > Number(roll.remainingWeightKg)) {
+                    nextValue = String(roll.remainingWeightKg);
+                }
+            }
             const updatedRoll = {
                 ...roll,
-                [field]: value
+                [field]: nextValue
             };
             if (field === 'rollNumber' || field === 'rollNo') {
-                updatedRoll.rollNumber = value;
-                updatedRoll.rollNo = value;
+                updatedRoll.rollNumber = nextValue;
+                updatedRoll.rollNo = nextValue;
             }
             if (field === 'fabricLength' || field === 'length') {
-                updatedRoll.fabricLength = value;
-                updatedRoll.length = value;
+                updatedRoll.fabricLength = nextValue;
+                updatedRoll.length = nextValue;
             }
             if (field === 'totalQuantityKg' || field === 'qtyKgs' || field === 'netWeight' || field === 'grossWeight') {
                 if (field === 'totalQuantityKg' || field === 'qtyKgs') {
-                    updatedRoll.totalQuantityKg = value;
-                    updatedRoll.qtyKgs = value;
+                    updatedRoll.totalQuantityKg = nextValue;
+                    updatedRoll.qtyKgs = nextValue;
                 }
                 if (selectedFinishedGood) {
                     const computedPcs = computeRollQtyPcs(updatedRoll);
@@ -372,8 +574,8 @@ export default function PackingSlipRollsSection({
                 }
             }
             if (field === 'totalQuantityPcs' || field === 'qtyPcs') {
-                updatedRoll.totalQuantityPcs = value;
-                updatedRoll.qtyPcs = value;
+                updatedRoll.totalQuantityPcs = nextValue;
+                updatedRoll.qtyPcs = nextValue;
             }
             return updatedRoll;
         });
@@ -389,7 +591,7 @@ export default function PackingSlipRollsSection({
 
     return (
         <div className="space-y-3 pt-3 border-t border-border font-sans">
-            {/* Header with Title and + Add Roll Button */}
+            {/* Header with Title, Sort Control, and + Add Roll Button */}
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                     <div className="p-1 rounded bg-primary/10 text-primary">
@@ -400,18 +602,31 @@ export default function PackingSlipRollsSection({
                             <span>{title}</span>
                             {required && <span className="text-danger">*</span>}
                         </h4>
-                        {subtitle && <p className="text-[10.5px] text-text-muted">{subtitle}</p>}
+                        <p className="text-[10px] text-text-muted">{subtitle}</p>
                     </div>
                 </div>
+                <div className="flex items-center gap-2">
+                    {canSelectFromInventory && (
+                        <select
+                            value={sortBy}
+                            onChange={(e) => setSortBy(e.target.value)}
+                            className="border border-border rounded-md px-2 py-1 bg-card-bg text-[10.5px] font-semibold text-text-main focus:outline-none focus:border-primary cursor-pointer"
+                            title="Roll picker sort order"
+                        >
+                            <option value="width_fifo">Width ascending + FIFO</option>
+                            <option value="fifo">FIFO only</option>
+                        </select>
+                    )}
 
-                <button
-                    type="button"
-                    onClick={handleAddRoll}
-                    className="flex items-center gap-1 px-2.5 py-1 bg-primary/10 hover:bg-primary/20 text-primary border border-primary/30 rounded-md text-[11px] font-bold transition-all cursor-pointer shadow-2xs"
-                >
-                    <Plus size={13} />
-                    <span>+ Add Roll</span>
-                </button>
+                    <button
+                        type="button"
+                        onClick={handleAddRoll}
+                        className="flex items-center gap-1 px-2.5 py-1 bg-primary/10 hover:bg-primary/20 text-primary border border-primary/30 rounded-md text-[11px] font-bold transition-all cursor-pointer shadow-2xs"
+                    >
+                        <Plus size={13} />
+                        <span>+ Add Roll</span>
+                    </button>
+                </div>
             </div>
 
             {/* Empty State */}
@@ -492,6 +707,10 @@ export default function PackingSlipRollsSection({
                                                 onSelectRoll={handleSelectAvailableRoll}
                                                 onClearRoll={handleClearRoll}
                                                 availableRolls={availableRolls}
+                                                rawMaterialId={rawMaterialId}
+                                                rawMaterialLabel={rawMaterialLabel}
+                                                sortBy={sortBy}
+                                                allSelectedRolls={rolls}
                                             />
                                         ) : (
                                             <input
@@ -506,7 +725,10 @@ export default function PackingSlipRollsSection({
                                         )}
                                         {roll.materialName && (
                                             <p className="text-[9.5px] text-primary font-medium truncate mt-0.5">
-                                                {roll.materialName} {roll.remainingMeters != null && `• Stock: ${roll.remainingMeters}m`}
+                                                {roll.materialName}
+                                                {roll.lengthNotRecorded
+                                                    ? ` • Length not recorded • ${roll.remainingWeightKg ?? roll.netWeight ?? 0} Kg`
+                                                    : (roll.remainingMeters != null ? ` • Stock: ${roll.remainingMeters}m${roll.remainingWeightKg != null ? ` (${roll.remainingWeightKg} Kg)` : ''}` : '')}
                                             </p>
                                         )}
                                     </div>
@@ -630,6 +852,16 @@ export default function PackingSlipRollsSection({
                                         />
                                     </div>
                                 </div>
+
+                                {/* Low stock warning for selected inventory roll */}
+                                {roll.stockStatus === 'LOW_STOCK' && (
+                                    <div className="flex items-center gap-1.5 text-[10.5px] text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded px-2 py-1">
+                                        <AlertCircle size={12} className="shrink-0" />
+                                        <span>
+                                            Low stock: only {roll.lengthNotRecorded ? '— m' : `${roll.remainingMeters ?? 0} m`} / {roll.remainingWeightKg ?? 0} Kg left.
+                                        </span>
+                                    </div>
+                                )}
 
                                 {/* Soft validation hint if Net Weight > Gross Weight */}
                                 {isNwExceeded && (

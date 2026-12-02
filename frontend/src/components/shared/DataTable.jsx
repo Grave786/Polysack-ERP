@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
-import { Loader2, Database, ArrowUpDown, Pencil, Trash2, Columns, Download, Filter, X, AlertTriangle, Eye } from 'lucide-react';
+import { Loader2, Database, ArrowUpDown, Trash2, Columns, Download, Filter, X, AlertTriangle } from 'lucide-react';
 import SearchBar from './SearchBar';
 import Pagination from './Pagination';
+import ClickableRow, { getRowClickProps } from './ClickableRow';
 
 export default function DataTable({
     columns = [],
@@ -96,7 +97,7 @@ export default function DataTable({
     };
 
     const hasCustomActionsColumn = columns.some((col) => col.header && String(col.header).toUpperCase() === 'ACTIONS');
-    const showActionColumn = !hasCustomActionsColumn && (isEditable || isDeletable || (isViewable && Boolean(onView)));
+    const showActionColumn = !hasCustomActionsColumn && isDeletable;
 
     const handleConfirmBulkDelete = async () => {
         if (!onBulkDelete || selectedRowIds.length === 0) return;
@@ -305,10 +306,16 @@ export default function DataTable({
                                 const isRowSelected = selectedRowIds.includes(rowId);
                                 const isInactiveRecord = row.isActive === false;
 
+                                const canOpenRow = isViewable && Boolean(onView);
+                                const mobileRowProps = getRowClickProps({ row, onOpen: onView, enabled: canOpenRow });
+
                                 return (
                                     <div
                                         key={rowId}
+                                        {...mobileRowProps}
                                         className={`bg-card-bg border rounded-xl p-3.5 shadow-2xs space-y-2.5 transition-all w-full max-w-full box-border ${
+                                            canOpenRow ? 'cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary' : ''
+                                        } ${
                                             isInactiveRecord
                                                 ? 'border-border/60 bg-gray-100/50 text-text-muted opacity-75'
                                                 : isRowSelected
@@ -376,27 +383,6 @@ export default function DataTable({
                                         {/* Card Actions Footer */}
                                         {showActionColumn && (
                                             <div className="flex items-center justify-end gap-3 pt-2.5 border-t border-border/40">
-                                                {isViewable && onView && (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => onView(row)}
-                                                        className="flex items-center gap-1 text-xs font-semibold text-text-muted hover:text-primary transition-colors cursor-pointer"
-                                                        title="View Record Details"
-                                                    >
-                                                        <Eye size={14} />
-                                                        <span>View</span>
-                                                    </button>
-                                                )}
-                                                {isEditable && (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => onEdit(row)}
-                                                        className="flex items-center gap-1 text-xs font-semibold text-text-muted hover:text-primary transition-colors cursor-pointer"
-                                                    >
-                                                        <Pencil size={14} />
-                                                        <span>Edit</span>
-                                                    </button>
-                                                )}
                                                 {isDeletable && (
                                                     <button
                                                         type="button"
@@ -440,9 +426,14 @@ export default function DataTable({
                                             const isCenterAlign = col.align === 'center';
                                             const alignClass = isRightAlign ? 'text-right' : isCenterAlign ? 'text-center' : 'text-left';
                                             const flexAlignClass = isRightAlign ? 'justify-end' : isCenterAlign ? 'justify-center' : 'justify-start';
+                                            const stickyHeaderClass = col.sticky === 'left'
+                                                ? 'sticky left-0 z-20 bg-table-header-bg shadow-[2px_0_5px_-2px_rgba(0,0,0,0.08)]'
+                                                : col.sticky === 'right'
+                                                    ? 'sticky right-0 z-20 bg-table-header-bg shadow-[-4px_0_8px_-4px_rgba(0,0,0,0.12)]'
+                                                    : '';
 
                                             return (
-                                                <th key={idx} className={`px-3 py-3 border-b border-border/40 whitespace-nowrap ${alignClass}`}>
+                                                <th key={idx} className={`px-3 py-3 border-b border-border/40 whitespace-nowrap ${alignClass} ${stickyHeaderClass}`}>
                                                     <div className={`flex items-center gap-1.5 ${flexAlignClass}`}>
                                                         <span>{col.header}</span>
                                                         {col.sortable && (
@@ -467,10 +458,15 @@ export default function DataTable({
                                         const isRowSelected = selectedRowIds.includes(rowId);
                                         const isInactiveRecord = row.isActive === false;
 
+                                        const isRowAlignTop = columns.some((c) => c.alignTop);
+                                        const canOpenRow = isViewable && Boolean(onView);
                                         return (
-                                            <tr
+                                            <ClickableRow
                                                 key={rowId}
-                                                className={`transition-colors duration-150 text-text-main ${
+                                                row={row}
+                                                onOpen={onView}
+                                                enabled={canOpenRow}
+                                                className={`group transition-colors duration-150 text-text-main ${
                                                     isInactiveRecord
                                                         ? 'bg-gray-100/70 text-text-muted opacity-60'
                                                         : isRowSelected
@@ -478,7 +474,7 @@ export default function DataTable({
                                                         : 'hover:bg-app-bg/60'
                                                 }`}
                                             >
-                                                <td className="px-3 py-3 w-10 text-center whitespace-nowrap">
+                                                <td className={`px-3 py-3 w-10 text-center whitespace-nowrap ${isRowAlignTop ? 'align-top' : ''}`}>
                                                     <input
                                                         type="checkbox"
                                                         checked={isRowSelected}
@@ -512,9 +508,21 @@ export default function DataTable({
                                                     const isRightAlign = col.align === 'right';
                                                     const isCenterAlign = col.align === 'center';
                                                     const alignClass = isRightAlign ? 'text-right' : isCenterAlign ? 'text-center' : 'text-left';
+                                                    const wrapClass = col.allowWrap ? 'whitespace-normal' : 'whitespace-nowrap';
+                                                    const vAlignClass = (col.alignTop || isRowAlignTop) ? 'align-top' : '';
+                                                    const stickyBgClass = isInactiveRecord
+                                                        ? 'bg-gray-100'
+                                                        : isRowSelected
+                                                            ? 'bg-primary/5 group-hover:bg-primary/10'
+                                                            : 'bg-card-bg group-hover:bg-app-bg';
+                                                    const stickyCellClass = col.sticky === 'left'
+                                                        ? `sticky left-0 z-10 ${stickyBgClass} shadow-[2px_0_5px_-2px_rgba(0,0,0,0.08)]`
+                                                        : col.sticky === 'right'
+                                                            ? `sticky right-0 z-10 ${stickyBgClass} shadow-[-4px_0_8px_-4px_rgba(0,0,0,0.12)]`
+                                                            : '';
 
                                                     return (
-                                                        <td key={colIndex} className={`px-3 py-3 whitespace-nowrap text-xs font-medium ${alignClass}`}>
+                                                        <td key={colIndex} className={`px-3 py-3 ${wrapClass} ${vAlignClass} text-xs font-medium ${alignClass} ${stickyCellClass}`}>
                                                             {cellValue !== null && cellValue !== undefined ? cellValue : '-'}
                                                         </td>
                                                     );
@@ -523,28 +531,6 @@ export default function DataTable({
                                                 {showActionColumn && (
                                                     <td className="px-3 py-3 text-right whitespace-nowrap">
                                                         <div className="flex items-center justify-end gap-2">
-                                                            {isViewable && onView && (
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={() => onView(row)}
-                                                                    className="p-1 text-text-muted hover:text-primary transition-colors cursor-pointer rounded"
-                                                                    title="View Details"
-                                                                >
-                                                                    <Eye size={15} />
-                                                                </button>
-                                                            )}
-
-                                                            {isEditable && (
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={() => onEdit(row)}
-                                                                    className="p-1 text-text-muted hover:text-primary transition-colors cursor-pointer rounded"
-                                                                    title="Edit Record"
-                                                                >
-                                                                    <Pencil size={15} />
-                                                                </button>
-                                                            )}
-
                                                             {isDeletable && (
                                                                 <button
                                                                     type="button"
@@ -558,7 +544,7 @@ export default function DataTable({
                                                         </div>
                                                     </td>
                                                 )}
-                                            </tr>
+                                            </ClickableRow>
                                         );
                                     })}
                                 </tbody>

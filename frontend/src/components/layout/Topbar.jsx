@@ -2,11 +2,12 @@ import { useState, useEffect, useRef } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuthStore } from '../../store/authStore';
 import GlobalSearchBar from './GlobalSearchBar';
-import { Building2, ChevronDown, ShieldCheck, Bell, BellOff, LogOut, Loader2, Check, Menu, User, Settings, Users, ShoppingCart, CheckCircle, AlertTriangle, CheckCheck, ExternalLink, X } from 'lucide-react';
+import { Building2, ChevronDown, Bell, ShieldCheck, BellOff, LogOut, Loader2, Check, Menu, User, ShoppingCart, CheckCircle, AlertTriangle, CheckCheck, ExternalLink, X } from 'lucide-react';
 import axiosInstance from '../../api/axiosInstance';
-import { hasModulePermission, checkIsSuperAdmin, isTenantAdmin, hasApprovalPermission } from '../../utils/permissionUtils';
+import { checkIsSuperAdmin, hasApprovalPermission } from '../../utils/permissionUtils';
 import toast from 'react-hot-toast';
 import { formatDate } from '../../utils/dateUtils';
+import SignOutModal from './SignOutModal';
 
 // Helper to detect 24-character hexadecimal MongoDB ObjectId
 const isMongoObjectId = (val) => {
@@ -43,6 +44,8 @@ export default function Topbar({ onToggleSidebar }) {
 
     const notificationRef = useRef(null);
     const profileDropdownRef = useRef(null);
+    const avatarButtonRef = useRef(null);
+    const menuItemRefs = useRef([]);
 
     const userInitials = getInitials(user?.name);
     const roleDisplayName = getRoleDisplayName(user);
@@ -53,11 +56,6 @@ export default function Topbar({ onToggleSidebar }) {
 
     // Detect Super Admin to hide tenant-only elements like tenant notifications
     const isSuperAdmin = checkIsSuperAdmin(user);
-
-    // Module permission visibility checks
-    const canSeeCompanySettings = hasModulePermission(user, 'COMPANY_SETTINGS');
-    const canSeeRoles = hasModulePermission(user, 'ROLES');
-    const canSeeUsers = hasModulePermission(user, 'USERS');
 
     // Helper to format relative timestamps
     const formatTimeAgo = (dateStr) => {
@@ -216,6 +214,57 @@ export default function Topbar({ onToggleSidebar }) {
     // Dropdown States
     const [showNotificationDropdown, setShowNotificationDropdown] = useState(false);
     const [isProfileMenuOpen, setIsProfileMenuOpen] = useState(false);
+    const [isSignOutModalOpen, setIsSignOutModalOpen] = useState(false);
+    const [isSigningOut, setIsSigningOut] = useState(false);
+
+    // Esc key handling & focus restoration for Profile Dropdown
+    useEffect(() => {
+        if (!isProfileMenuOpen) return;
+        const focusTimer = setTimeout(() => {
+            menuItemRefs.current[0]?.focus();
+        }, 10);
+        const handleMenuKeyDown = (e) => {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                setIsProfileMenuOpen(false);
+                avatarButtonRef.current?.focus();
+            }
+        };
+        document.addEventListener('keydown', handleMenuKeyDown);
+        return () => {
+            clearTimeout(focusTimer);
+            document.removeEventListener('keydown', handleMenuKeyDown);
+        };
+    }, [isProfileMenuOpen]);
+
+    const handleProfileMenuKeyDown = (e, idx) => {
+        const items = menuItemRefs.current.filter(Boolean);
+        if (!items.length) return;
+        if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            items[(idx + 1) % items.length]?.focus();
+        } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            items[(idx - 1 + items.length) % items.length]?.focus();
+        } else if (e.key === 'Home') {
+            e.preventDefault();
+            items[0]?.focus();
+        } else if (e.key === 'End') {
+            e.preventDefault();
+            items[items.length - 1]?.focus();
+        }
+    };
+
+    const handleConfirmSignOut = async () => {
+        try {
+            setIsSigningOut(true);
+            await logout({ silent: true });
+            setIsSignOutModalOpen(false);
+            navigate('/login', { replace: true, state: { signedOut: true } });
+        } finally {
+            setIsSigningOut(false);
+        }
+    };
 
     const handleApprovePo = async (targetId, poNum) => {
         try {
@@ -477,8 +526,11 @@ export default function Topbar({ onToggleSidebar }) {
                 {/* Profile Menu */}
                 <div className="relative" ref={profileDropdownRef}>
                     <button
+                        ref={avatarButtonRef}
                         type="button"
-                        onClick={() => setIsProfileMenuOpen(!isProfileMenuOpen)}
+                        aria-haspopup="menu"
+                        aria-expanded={isProfileMenuOpen}
+                        onClick={() => setIsProfileMenuOpen((prev) => !prev)}
                         className="flex items-center gap-2 sm:gap-3 border-l border-sidebar-hover pl-2 sm:pl-4 py-1 rounded-lg hover:bg-sidebar-hover/60 transition-all cursor-pointer select-none"
                     >
                         <div className="w-8 h-8 sm:w-8.5 sm:h-8.5 rounded-full bg-primary text-sidebar-bg font-extrabold text-xs flex items-center justify-center shadow-xs shrink-0 select-none">
@@ -498,99 +550,56 @@ export default function Topbar({ onToggleSidebar }) {
                     </button>
 
                     {isProfileMenuOpen && (
-                        <div className="absolute right-0 mt-2 w-60 bg-card-bg border border-border shadow-2xl rounded-xl z-[100] py-2 font-sans text-xs text-text-main divide-y divide-border animate-in fade-in zoom-in-95 duration-100">
-                            <div className="px-4 py-3 bg-app-bg/50">
-                                <p className="font-bold text-text-main truncate text-xs">
-                                    {user?.name || 'User Account'}
-                                </p>
-                                <p className="text-[11px] font-mono text-text-muted truncate mt-0.5">
-                                    {userEmail}
-                                </p>
-                                <div className="mt-2 inline-block px-2 py-0.5 bg-primary/10 text-primary border border-primary/20 rounded text-[10px] font-bold uppercase tracking-wider">
-                                    {roleDisplayName}
+                        <div
+                            role="menu"
+                            aria-label="User profile menu"
+                            className="absolute right-0 mt-2 w-60 bg-card-bg border border-border shadow-2xl rounded-xl z-[100] py-2 font-sans text-xs text-text-main divide-y divide-border animate-in fade-in zoom-in-95 duration-100"
+                        >
+                            <div className="px-4 py-3 bg-app-bg/50 flex items-center gap-2.5">
+                                <div className="w-9 h-9 rounded-full bg-primary text-sidebar-bg font-extrabold text-xs flex items-center justify-center shrink-0">
+                                    {userInitials}
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                    <p className="font-bold text-text-main truncate text-xs">
+                                        {user?.name || 'User Account'}
+                                    </p>
+                                    <p className="text-[11px] font-mono text-text-muted truncate mt-0.5">
+                                        {userEmail}
+                                    </p>
+                                    <div className="mt-1.5 inline-block px-2 py-0.5 bg-primary/10 text-primary border border-primary/20 rounded text-[10px] font-bold uppercase tracking-wider">
+                                        {roleDisplayName}
+                                    </div>
                                 </div>
                             </div>
 
                             <div className="py-1">
                                 <button
+                                    ref={(el) => { menuItemRefs.current[0] = el; }}
                                     type="button"
+                                    role="menuitem"
+                                    onKeyDown={(e) => handleProfileMenuKeyDown(e, 0)}
                                     onClick={() => {
                                         setIsProfileMenuOpen(false);
                                         navigate('/profile');
                                     }}
-                                    className="w-full px-4 py-2.5 flex items-center gap-2.5 text-text-main hover:bg-app-bg transition-colors font-medium cursor-pointer text-xs"
+                                    className="w-full px-4 py-2.5 flex items-center gap-2.5 text-text-main hover:bg-app-bg focus:bg-app-bg focus:outline-none transition-colors font-medium cursor-pointer text-xs"
                                 >
                                     <User size={15} className="text-primary" />
                                     <span>My Profile</span>
                                 </button>
-
-                                {isSuperAdmin ? (
-                                    <button
-                                        type="button"
-                                        onClick={() => {
-                                            setIsProfileMenuOpen(false);
-                                            navigate('/administration/tenants');
-                                        }}
-                                        className="w-full px-4 py-2.5 flex items-center gap-2.5 text-text-main hover:bg-app-bg transition-colors font-medium cursor-pointer text-xs"
-                                    >
-                                        <Building2 size={15} className="text-amber-500" />
-                                        <span>Tenant Accounts</span>
-                                    </button>
-                                ) : (
-                                    <>
-                                        {canSeeCompanySettings && (
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    setIsProfileMenuOpen(false);
-                                                    navigate('/administration');
-                                                }}
-                                                className="w-full px-4 py-2.5 flex items-center gap-2.5 text-text-main hover:bg-app-bg transition-colors font-medium cursor-pointer text-xs"
-                                            >
-                                                <Building2 size={15} className="text-amber-500" />
-                                                <span>Company Settings</span>
-                                            </button>
-                                        )}
-
-                                        {canSeeRoles && (
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    setIsProfileMenuOpen(false);
-                                                    navigate('/administration/roles');
-                                                }}
-                                                className="w-full px-4 py-2.5 flex items-center gap-2.5 text-text-main hover:bg-app-bg transition-colors font-medium cursor-pointer text-xs"
-                                            >
-                                                <ShieldCheck size={15} className="text-purple-500" />
-                                                <span>Roles & Permissions</span>
-                                            </button>
-                                        )}
-
-                                        {canSeeUsers && (
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    setIsProfileMenuOpen(false);
-                                                    navigate('/administration/users');
-                                                }}
-                                                className="w-full px-4 py-2.5 flex items-center gap-2.5 text-text-main hover:bg-app-bg transition-colors font-medium cursor-pointer text-xs"
-                                            >
-                                                <Users size={15} className="text-blue-500" />
-                                                <span>User Accounts</span>
-                                            </button>
-                                        )}
-                                    </>
-                                )}
                             </div>
 
                             <div className="pt-1">
                                 <button
+                                    ref={(el) => { menuItemRefs.current[1] = el; }}
                                     type="button"
+                                    role="menuitem"
+                                    onKeyDown={(e) => handleProfileMenuKeyDown(e, 1)}
                                     onClick={() => {
                                         setIsProfileMenuOpen(false);
-                                        logout();
+                                        setIsSignOutModalOpen(true);
                                     }}
-                                    className="w-full px-4 py-2.5 flex items-center gap-2.5 text-rose-600 hover:bg-rose-50 hover:text-rose-700 transition-colors font-bold cursor-pointer text-xs"
+                                    className="w-full px-4 py-2.5 flex items-center gap-2.5 text-rose-600 hover:bg-rose-50 focus:bg-rose-50 focus:outline-none hover:text-rose-700 transition-colors font-bold cursor-pointer text-xs"
                                 >
                                     <LogOut size={15} />
                                     <span>Sign Out</span>
@@ -600,6 +609,22 @@ export default function Topbar({ onToggleSidebar }) {
                     )}
                 </div>
             </div>
+
+            <SignOutModal
+                isOpen={isSignOutModalOpen}
+                isSigningOut={isSigningOut}
+                userInitials={userInitials}
+                userName={user?.name || 'Authorized User'}
+                userEmail={userEmail}
+                roleDisplayName={roleDisplayName}
+                onCancel={() => {
+                    if (!isSigningOut) {
+                        setIsSignOutModalOpen(false);
+                        avatarButtonRef.current?.focus();
+                    }
+                }}
+                onConfirm={handleConfirmSignOut}
+            />
         </header>
     );
 }

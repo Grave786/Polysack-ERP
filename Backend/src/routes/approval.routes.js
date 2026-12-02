@@ -3,6 +3,7 @@ const router = express.Router();
 const {
     getApprovals,
     getPendingCount,
+    getPendingSummary,
     getApprovalById,
     approveApproval,
     rejectApproval,
@@ -15,6 +16,7 @@ router.use(authenticate, requireApprovalPermission);
 // ── GET routes ──────────────────────────────────────────────────────────────
 router.get('/', getApprovals);
 router.get('/pending-count', getPendingCount);
+router.get('/pending-summary', getPendingSummary);
 router.get('/:id', getApprovalById);
 
 // ── Action routes ───────────────────────────────────────────────────────────

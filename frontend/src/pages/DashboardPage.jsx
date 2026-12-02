@@ -39,6 +39,7 @@ import { useAuthStore } from '../store/authStore';
 import axiosInstance from '../api/axiosInstance';
 import toast from 'react-hot-toast';
 import { formatDate, getTodayLocalDateString, formatToLocalDateString } from '../utils/dateUtils';
+import PendingApprovalsSection from '../components/dashboard/PendingApprovalsSection';
 
 /**
  * Helper to check if a date value falls within [startYMD, endYMD]
@@ -930,6 +931,9 @@ export default function DashboardPage() {
                     </div>
                 </div>
             </div>
+
+            {/* PENDING APPROVALS (Always shows current pending items, unaffected by date filter) */}
+            <PendingApprovalsSection />
 
             {/* 3. SECOND STAT ROW */}
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">

@@ -23,6 +23,8 @@ export default function AttendancePage() {
     const [selectedShift, setSelectedShift] = useState(null);
     const [isShiftDrawerOpen, setIsShiftDrawerOpen] = useState(false);
     const [isRosterDrawerOpen, setIsRosterDrawerOpen] = useState(false);
+    const [externalViewRecord, setExternalViewRecord] = useState(null);
+    const [returnToAttendanceView, setReturnToAttendanceView] = useState(null);
 
     // Create Shift Modal State
     const [isShiftModalOpen, setIsShiftModalOpen] = useState(false);
@@ -284,11 +286,17 @@ export default function AttendancePage() {
             const res = await axiosInstance.post('/attendance/manual-punch', payload);
 
             if (res.data?.success) {
+                const updatedRec = res.data.data || selectedAttendance;
+                const shouldReopen = Boolean(returnToAttendanceView?.tabKey === 'attendance');
                 toast.success('Attendance punch logged successfully!');
                 setIsPunchDrawerOpen(false);
                 setIsManualPunchModalOpen(false);
                 setSelectedAttendance(null);
                 setRefreshKey((prev) => prev + 1);
+                if (shouldReopen && updatedRec) {
+                    setReturnToAttendanceView(null);
+                    setTimeout(() => setExternalViewRecord(updatedRec), 50);
+                }
             }
         } catch (err) {
             console.error('Error logging manual punch:', err);
@@ -320,11 +328,17 @@ export default function AttendancePage() {
             const res = await axiosInstance.post('/rosters', payload);
 
             if (res.data?.success) {
+                const updatedRoster = res.data.data || selectedShift;
+                const shouldReopen = Boolean(returnToAttendanceView?.tabKey === 'roster');
                 toast.success(`Shift Roster assigned to ${rosterForm.selectedEmployeeIds.length} employee(s)!`);
                 setIsRosterDrawerOpen(false);
                 setIsShiftModalOpen(false);
                 setSelectedShift(null);
                 setRefreshKey((prev) => prev + 1);
+                if (shouldReopen && updatedRoster) {
+                    setReturnToAttendanceView(null);
+                    setTimeout(() => setExternalViewRecord(updatedRoster), 50);
+                }
             }
         } catch (err) {
             console.error('Error assigning roster:', err);
@@ -667,6 +681,7 @@ export default function AttendancePage() {
             resourcePath: '/attendance',
             columns: biometricColumns,
             onEdit: (record) => {
+                setReturnToAttendanceView({ tabKey: 'attendance', record });
                 setSelectedAttendance(record);
                 setIsManualPunchModalOpen(true);
                 setIsPunchDrawerOpen(true);
@@ -679,6 +694,7 @@ export default function AttendancePage() {
             resourcePath: '/rosters',
             columns: rosterColumns,
             onEdit: (record) => {
+                setReturnToAttendanceView({ tabKey: 'roster', record });
                 setSelectedShift(record);
                 setIsShiftModalOpen(true);
             }
@@ -765,14 +781,18 @@ export default function AttendancePage() {
                 onTabChange={(key) => setActiveTabKey(key)}
                 onEdit={(record) => {
                     if (activeTabKey === 'attendance') {
+                        setReturnToAttendanceView({ tabKey: 'attendance', record });
                         setSelectedAttendance(record);
                         setIsManualPunchModalOpen(true);
                         setIsPunchDrawerOpen(true);
                     } else if (activeTabKey === 'roster') {
+                        setReturnToAttendanceView({ tabKey: 'roster', record });
                         setSelectedShift(record);
                         setIsShiftModalOpen(true);
                     }
                 }}
+                externalViewRecord={externalViewRecord}
+                onClearExternalViewRecord={() => setExternalViewRecord(null)}
                 headerActions={renderDynamicHeaderAction()}
             />
 
@@ -783,6 +803,10 @@ export default function AttendancePage() {
                     setIsPunchDrawerOpen(false);
                     setIsManualPunchModalOpen(false);
                     setSelectedAttendance(null);
+                    if (returnToAttendanceView?.tabKey === 'attendance') {
+                        setExternalViewRecord(returnToAttendanceView.record);
+                        setReturnToAttendanceView(null);
+                    }
                 }}
                 title={selectedAttendance ? "Edit Attendance Log / Manual Punch" : "Manual Punch & Attendance Log"}
                 subtitle={selectedAttendance ? "Modify gate punch timestamp, shift assignment, and status" : "Record gate punch timestamp, shift assignment, and overtime for plant workforce"}
@@ -938,6 +962,10 @@ export default function AttendancePage() {
                     setIsRosterDrawerOpen(false);
                     setIsShiftModalOpen(false);
                     setSelectedShift(null);
+                    if (returnToAttendanceView?.tabKey === 'roster') {
+                        setExternalViewRecord(returnToAttendanceView.record);
+                        setReturnToAttendanceView(null);
+                    }
                 }}
                 title={selectedShift ? "Edit Shift Roster & Overtime Rules" : "Assign Shift Roster & Overtime Rules"}
                 subtitle={selectedShift ? "Modify employee shift schedule, effective period & overtime limits" : "Assign plant workers to rotational shift schedules, effective period & overtime limits"}

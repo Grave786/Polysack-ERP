@@ -1,10 +1,10 @@
 import { useState } from 'react';
-import { Truck, CheckCircle2, XCircle, MapPin, Package, Calendar, User, Phone, FileCheck, AlertTriangle, ShieldCheck, UploadCloud, Eye, ZoomIn, X } from 'lucide-react';
+import { Truck, CheckCircle2, XCircle, MapPin, Package, Calendar, User, Phone, FileCheck, AlertTriangle, ShieldCheck, UploadCloud, Eye, ZoomIn, X, Edit3 } from 'lucide-react';
 import axiosInstance from '../../api/axiosInstance';
 import toast from 'react-hot-toast';
 import { formatDate } from '../../utils/dateUtils';
 
-export default function ViewDispatchModal({ isOpen, dispatch, onClose, onOpenUploadPod, onSuccess }) {
+export default function ViewDispatchModal({ isOpen, dispatch, onClose, onOpenUploadPod, onSuccess, canEdit = false, onEdit = null }) {
     if (!isOpen || !dispatch) return null;
 
     const [isApproving, setIsApproving] = useState(false);
@@ -414,11 +414,24 @@ export default function ViewDispatchModal({ isOpen, dispatch, onClose, onOpenUpl
                         )}
                     </div>
 
-                    <div className="flex justify-end pt-2 border-t border-border">
+                    <div className="flex justify-end gap-2.5 pt-2 border-t border-border">
+                        {canEdit && onEdit && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    onClose?.();
+                                    onEdit(dispatch);
+                                }}
+                                className="flex items-center gap-1.5 px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-lg text-xs transition-colors shadow-xs cursor-pointer"
+                            >
+                                <Edit3 size={14} />
+                                <span>Edit</span>
+                            </button>
+                        )}
                         <button
                             type="button"
                             onClick={onClose}
-                            className="px-4 py-2 border border-border rounded-lg text-xs font-bold text-text-muted hover:text-text-main"
+                            className="px-4 py-2 border border-border rounded-lg text-xs font-bold text-text-muted hover:text-text-main cursor-pointer"
                         >
                             Close
                         </button>

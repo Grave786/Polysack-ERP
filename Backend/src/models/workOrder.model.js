@@ -207,8 +207,54 @@ const RollSpecificationSchema = new mongoose.Schema({
         type: Number,
         default: null,
         min: [0, 'Total quantity in Pcs cannot be negative']
+    },
+    fifoOverride: {
+        type: Boolean,
+        default: false
+    },
+    sourceRoll: {
+        id: { type: mongoose.Schema.Types.ObjectId, default: null },
+        source: { type: String, enum: ['GRN', 'MANUAL', 'FABRIC_ROLL', ''], default: '' }
     }
 }, { _id: true });
+
+const WorkOrderMaterialSchema = new mongoose.Schema({
+    rawMaterial: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'RawMaterial',
+        required: true
+    },
+    role: {
+        type: String,
+        enum: ['PRIMARY_FABRIC', 'ADDITIONAL'],
+        required: true
+    },
+    qtyPerBag: {
+        type: Number,
+        required: true,
+        min: [0, 'Quantity per bag cannot be negative']
+    },
+    requiredQty: {
+        type: Number,
+        default: 0,
+        min: 0
+    },
+    source: {
+        type: String,
+        enum: ['BOM', 'MANUAL'],
+        default: 'BOM'
+    },
+    bomRawMaterial: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'RawMaterial',
+        default: null
+    },
+    note: {
+        type: String,
+        trim: true,
+        default: ''
+    }
+}, { _id: false });
 
 const JobOrderDetailsSchema = new mongoose.Schema({
     rolls: {
@@ -402,6 +448,10 @@ const WorkOrderSchema = new mongoose.Schema({
         ref: 'BOM',
         required: [true, 'BOM reference is required']
     },
+    materials: {
+        type: [WorkOrderMaterialSchema],
+        default: []
+    },
     targetQuantity: {
         type: Number,
         required: [true, 'Target Quantity is required'],
@@ -509,6 +559,36 @@ const WorkOrderSchema = new mongoose.Schema({
         type: mongoose.Schema.Types.ObjectId,
         ref: 'Employee'
     }],
+    startStage: {
+        type: String,
+        enum: [
+            'TAPE_EXTRUSION',
+            'CIRCULAR_WEAVING',
+            'EXTRUSION_LAMINATION',
+            'FLEXO_PRINTING',
+            'CUTTING_SEWING',
+            'STITCHING',
+            'HANDLE_ATTACHMENT',
+            'BALING_PACKING'
+        ],
+        default: null
+    },
+    skippedStages: {
+        type: [{
+            type: String,
+            enum: [
+                'TAPE_EXTRUSION',
+                'CIRCULAR_WEAVING',
+                'EXTRUSION_LAMINATION',
+                'FLEXO_PRINTING',
+                'CUTTING_SEWING',
+                'STITCHING',
+                'HANDLE_ATTACHMENT',
+                'BALING_PACKING'
+            ]
+        }],
+        default: []
+    },
     stages: {
         type: [WorkOrderStageSchema],
         validate: {
@@ -523,6 +603,36 @@ const WorkOrderSchema = new mongoose.Schema({
         default: () => ({})
     },
     inks: [{ type: String }],
+    inkDetails: [{
+        name: { type: String, trim: true, default: '' },
+        side: { type: String, enum: ['FRONT', 'BACK', 'BOTH'], default: 'BOTH' }
+    }],
+    jobSpec: {
+        type: mongoose.Schema.Types.Mixed,
+        default: null
+    },
+    printInstructions: {
+        matter: { type: String, trim: true, maxlength: 2000, default: '' },
+        layoutSide: { type: String, enum: ['FRONT', 'BACK', 'BOTH', 'GUSSET', ''], default: '' },
+        layoutNote: { type: String, trim: true, maxlength: 500, default: '' },
+        artworkRef: { type: String, trim: true, maxlength: 150, default: '' },
+        artworkVersion: { type: String, trim: true, maxlength: 50, default: '' },
+        frontShadeRef: { type: String, trim: true, maxlength: 200, default: '' },
+        backShadeRef: { type: String, trim: true, maxlength: 200, default: '' },
+        approvalStatus: { type: String, enum: ['Pending', 'Approved by Customer'], default: 'Pending' },
+        approvedBy: { type: String, trim: true, maxlength: 150, default: '' },
+        approvalDate: { type: Date, default: null }
+    },
+    packingInstructions: {
+        piecesPerBundle: { type: Number, min: 0, default: null },
+        bundlesPerBale: { type: Number, min: 0, default: null },
+        labelMarkingText: { type: String, trim: true, maxlength: 500, default: '' },
+        specialInstructions: { type: String, trim: true, maxlength: 2000, default: '' }
+    },
+    artworkFiles: {
+        type: [JobOrderFileSchema],
+        default: []
+    },
     approvalStatus: {
         type: String,
         enum: ['PENDING_APPROVAL', 'APPROVED', 'REJECTED']
@@ -554,6 +664,12 @@ const WorkOrderSchema = new mongoose.Schema({
         type: String,
         trim: true,
         default: ''
+    },
+    reconciliationOverride: {
+        overridden: { type: Boolean, default: false },
+        reason: { type: String, trim: true, default: '' },
+        overriddenBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+        overriddenAt: { type: Date, default: null }
     },
     isActive: {
         type: Boolean,

@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { Plus, UserCheck, UserX, UserPlus, RefreshCw, ShieldCheck, CheckCircle2, Pencil, X, Building2, ExternalLink } from 'lucide-react';
+import { Plus, UserCheck, UserX, UserPlus, RefreshCw, ShieldCheck, CheckCircle2, X, Building2, ExternalLink } from 'lucide-react';
 import { useAuthStore } from '../store/authStore';
 import TabbedResourcePage from '../components/shared/TabbedResourcePage';
 import SlideOverPanel from '../components/shared/SlideOverPanel';
@@ -34,6 +34,8 @@ export default function UserManagementPage() {
         facility_id: '',
         isSaving: false
     });
+    const [externalViewRecord, setExternalViewRecord] = useState(null);
+    const [returnToViewUser, setReturnToViewUser] = useState(null);
 
     const [formData, setFormData] = useState({
         name: '',
@@ -71,11 +73,18 @@ export default function UserManagementPage() {
     }, [refreshKey, isSuperAdmin]);
 
     // Open Edit User Modal (Blocked for self to prevent lockout)
-    const handleOpenEditUser = (user) => {
+    const handleOpenEditUser = (user, fromViewModal = false) => {
         const currentUserId = currentUser?._id || currentUser?.id;
         if (String(user._id) === String(currentUserId)) {
             toast.error('Self-role change is restricted to prevent accidental lockout.');
+            if (fromViewModal) setExternalViewRecord(user);
             return;
+        }
+
+        if (fromViewModal) {
+            setReturnToViewUser(user);
+        } else {
+            setReturnToViewUser(null);
         }
 
         const roleId = typeof user.role === 'object' ? user.role?._id : user.role;
@@ -108,9 +117,15 @@ export default function UserManagementPage() {
             });
 
             if (res.data?.success) {
+                const updatedUser = res.data.data || editModal.user;
+                const shouldReopen = Boolean(returnToViewUser);
                 toast.success(`User '${editModal.user.name}' updated successfully!`, { id: 'edit-user-toast' });
                 setEditModal({ isOpen: false, user: null, role: '', facility_id: '', isSaving: false });
                 setRefreshKey((prev) => prev + 1);
+                if (shouldReopen) {
+                    setReturnToViewUser(null);
+                    setTimeout(() => setExternalViewRecord(updatedUser), 50);
+                }
             }
         } catch (err) {
             console.error('Error updating user:', err);
@@ -254,25 +269,6 @@ export default function UserManagementPage() {
                         <button
                             type="button"
                             disabled={isSelf}
-                            onClick={() => !isSelf && handleOpenEditUser(row)}
-                            className={`flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-extrabold transition-all shadow-2xs ${
-                                isSelf
-                                    ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed opacity-60'
-                                    : 'bg-app-bg text-text-muted hover:text-primary hover:bg-primary/10 border border-border cursor-pointer'
-                            }`}
-                            title={
-                                isSelf
-                                    ? 'Self-role change is restricted to prevent accidental lockout'
-                                    : 'Edit User Role & Facility'
-                            }
-                        >
-                            <Pencil size={13} />
-                            <span>Edit</span>
-                        </button>
-
-                        <button
-                            type="button"
-                            disabled={isSelf}
                             onClick={() => !isSelf && handleToggleActive(row)}
                             className={`flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-extrabold transition-all shadow-2xs ${
                                 isSelf
@@ -386,6 +382,14 @@ export default function UserManagementPage() {
         }
     ];
 
+    const currentUserId = currentUser?._id || currentUser?.id;
+    const canEditUserRecord = (row) => Boolean(row && String(row._id) !== String(currentUserId));
+    const userEditDisabledReason = (row) => (
+        row && String(row._id) === String(currentUserId)
+            ? 'Self-role change is restricted to prevent accidental lockout'
+            : ''
+    );
+
     const tabs = isSuperAdmin
         ? [
               {
@@ -393,14 +397,17 @@ export default function UserManagementPage() {
                   label: 'Platform Super Admins',
                   resourcePath: '/users',
                   columns: columns,
-                  availableStatuses: ['Active', 'Inactive']
+                  availableStatuses: ['Active', 'Inactive'],
+                  canEditRecord: canEditUserRecord,
+                  editDisabledReason: userEditDisabledReason
               },
               {
                   key: 'tenant-admins',
                   label: 'Tenant Administrators (Across Organizations)',
                   resourcePath: '/super-admin/tenant-admins',
                   columns: tenantAdminColumns,
-                  availableStatuses: ['Active', 'Inactive']
+                  availableStatuses: ['Active', 'Inactive'],
+                  isEditable: false
               }
           ]
         : [
@@ -409,7 +416,9 @@ export default function UserManagementPage() {
                   label: 'User Accounts',
                   resourcePath: '/users',
                   columns: columns,
-                  availableStatuses: ['Active', 'Inactive']
+                  availableStatuses: ['Active', 'Inactive'],
+                  canEditRecord: canEditUserRecord,
+                  editDisabledReason: userEditDisabledReason
               }
           ];
 
@@ -432,6 +441,9 @@ export default function UserManagementPage() {
                 description={isSuperAdmin ? "Overview of Platform Super Admins and organization Tenant Administrators." : "Manage tenant user accounts, assigned RBAC roles, facility access, and account activation status."}
                 tabs={tabs}
                 headerActions={headerButton}
+                onEdit={(rec) => handleOpenEditUser(rec, true)}
+                externalViewRecord={externalViewRecord}
+                onClearExternalViewRecord={() => setExternalViewRecord(null)}
             />
 
             {/* SlideOverPanel Drawer for Creating New User */}
@@ -549,7 +561,13 @@ export default function UserManagementPage() {
                 <div className="fixed inset-0 bg-black/60 z-[70] flex items-center justify-center p-4 animate-in fade-in duration-150">
                     <div
                         className="fixed inset-0"
-                        onClick={() => setEditModal({ isOpen: false, user: null, role: '', facility_id: '', isSaving: false })}
+                        onClick={() => {
+                            setEditModal({ isOpen: false, user: null, role: '', facility_id: '', isSaving: false });
+                            if (returnToViewUser) {
+                                setExternalViewRecord(returnToViewUser);
+                                setReturnToViewUser(null);
+                            }
+                        }}
                     />
                     <div className="relative z-10 w-full max-w-md bg-card-bg border border-border rounded-xl shadow-2xl p-6 font-sans space-y-4 animate-in zoom-in-95 duration-150">
                         <div className="flex justify-between items-center pb-3 border-b border-border">
@@ -563,7 +581,13 @@ export default function UserManagementPage() {
                             </div>
                             <button
                                 type="button"
-                                onClick={() => setEditModal({ isOpen: false, user: null, role: '', facility_id: '', isSaving: false })}
+                                onClick={() => {
+                                    setEditModal({ isOpen: false, user: null, role: '', facility_id: '', isSaving: false });
+                                    if (returnToViewUser) {
+                                        setExternalViewRecord(returnToViewUser);
+                                        setReturnToViewUser(null);
+                                    }
+                                }}
                                 className="text-text-muted hover:text-text-main cursor-pointer"
                             >
                                 <X size={16} />
@@ -621,7 +645,13 @@ export default function UserManagementPage() {
                             <div className="flex items-center justify-end gap-2 pt-3 border-t border-border">
                                 <button
                                     type="button"
-                                    onClick={() => setEditModal({ isOpen: false, user: null, role: '', facility_id: '', isSaving: false })}
+                                    onClick={() => {
+                                        setEditModal({ isOpen: false, user: null, role: '', facility_id: '', isSaving: false });
+                                        if (returnToViewUser) {
+                                            setExternalViewRecord(returnToViewUser);
+                                            setReturnToViewUser(null);
+                                        }
+                                    }}
                                     className="px-4 py-2 border border-border rounded-md text-xs font-semibold text-text-main hover:bg-gray-100 transition-colors cursor-pointer"
                                 >
                                     Cancel

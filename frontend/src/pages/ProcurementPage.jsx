@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Plus, Download, Truck, FileText, Check, Eye, Pencil, X, Wallet, AlertCircle, Users, CreditCard } from 'lucide-react';
+import { Plus, Download, Truck, FileText, Check, X, Wallet, AlertCircle, Users, CreditCard } from 'lucide-react';
 import TabbedResourcePage from '../components/shared/TabbedResourcePage';
 import CreatePurchaseOrderPanel from '../components/procurement/CreatePurchaseOrderPanel';
 import CreateGRNPanel from '../components/procurement/CreateGRNPanel';
@@ -76,7 +76,89 @@ export default function ProcurementPage() {
 
     // Detail View Modal State
     const [viewRecord, setViewRecord] = useState(null);
+    const [viewTabKey, setViewTabKey] = useState('purchase-orders');
     const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
+    const [returnToView, setReturnToView] = useState(null); // { type: 'PO' | 'GRN', record, tabKey }
+
+    const openPoView = async (rowOrId) => {
+        const id = typeof rowOrId === 'string' ? rowOrId : rowOrId?._id;
+        if (typeof rowOrId === 'object' && rowOrId) {
+            setViewRecord(rowOrId);
+            setViewTabKey('purchase-orders');
+            setIsDetailModalOpen(true);
+        }
+        if (!id) return;
+        try {
+            const res = await axiosInstance.get(`/purchase-orders/${id}`);
+            if (res.data?.success && res.data.data) {
+                setViewRecord(res.data.data);
+                setViewTabKey('purchase-orders');
+                setIsDetailModalOpen(true);
+            }
+        } catch {
+            if (typeof rowOrId === 'string') {
+                toast.error('Failed to load Purchase Order details');
+            }
+        }
+    };
+
+    const openGrnView = async (rowOrId) => {
+        const id = typeof rowOrId === 'string' ? rowOrId : rowOrId?._id;
+        if (typeof rowOrId === 'object' && rowOrId) {
+            setViewRecord(rowOrId);
+            setViewTabKey('grns');
+            setIsDetailModalOpen(true);
+        }
+        if (!id) return;
+        try {
+            const res = await axiosInstance.get(`/grns/${id}`);
+            if (res.data?.success && res.data.data) {
+                setViewRecord(res.data.data);
+                setViewTabKey('grns');
+                setIsDetailModalOpen(true);
+            }
+        } catch {
+            if (typeof rowOrId === 'string') {
+                toast.error('Failed to load GRN details');
+            }
+        }
+    };
+
+    const canEditPo = (po) => {
+        if (!po) return false;
+        return po.status === 'DRAFT' || (isAdmin && ['PENDING_APPROVAL', 'SENT_TO_SUPPLIER', 'PARTIALLY_RECEIVED', 'FULLY_RECEIVED'].includes(po.status));
+    };
+
+    const handleEditFromViewModal = async (rec) => {
+        if (!rec) return;
+        setIsDetailModalOpen(false);
+        setViewRecord(null);
+
+        if (viewTabKey === 'grns') {
+            if (!isAdmin) return;
+            setReturnToView({ type: 'GRN', record: rec, tabKey: 'grns' });
+            setEditGrn(rec);
+            setSelectedPoForGrn(rec.purchaseOrder);
+            setIsGrnPanelOpen(true);
+            return;
+        }
+
+        setReturnToView({ type: 'PO', record: rec, tabKey: 'purchase-orders' });
+        let freshPo = rec;
+        if (rec._id) {
+            try {
+                const res = await axiosInstance.get(`/purchase-orders/${rec._id}`);
+                if (res.data?.success && res.data.data) {
+                    freshPo = res.data.data;
+                    setReturnToView({ type: 'PO', record: freshPo, tabKey: 'purchase-orders' });
+                }
+            } catch {
+                // Keep rec
+            }
+        }
+        setEditPo(freshPo);
+        setIsCreatePoOpen(true);
+    };
 
     // Print PO Modal State
     const [isPrintPoOpen, setIsPrintPoOpen] = useState(false);
@@ -618,27 +700,6 @@ export default function ProcurementPage() {
 
                 return (
                     <div className="flex items-center gap-2">
-                        <button
-                            type="button"
-                            onClick={async () => {
-                                setViewRecord(row);
-                                setIsDetailModalOpen(true);
-                                if (!row?._id) return;
-                                try {
-                                    const res = await axiosInstance.get(`/purchase-orders/${row._id}`);
-                                    if (res.data?.success && res.data.data) {
-                                        setViewRecord(res.data.data);
-                                    }
-                                } catch {
-                                    // Keep row data if detail fetch fails
-                                }
-                            }}
-                            className="text-gray-500 hover:text-blue-600 mr-1.5 cursor-pointer"
-                            title="View Details"
-                        >
-                            <Eye size={14} />
-                        </button>
-
                         {canPay && (
                             <button
                                 type="button"
@@ -648,43 +709,6 @@ export default function ProcurementPage() {
                             >
                                 <CreditCard size={13} />
                                 <span>Pay</span>
-                            </button>
-                        )}
-
-                        {row.status === 'DRAFT' && (
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    setEditPo(row);
-                                    setIsCreatePoOpen(true);
-                                }}
-                                className="text-gray-500 hover:text-amber-600 mr-1.5 cursor-pointer"
-                                title="Edit Draft Purchase Order"
-                            >
-                                <Pencil size={14} />
-                            </button>
-                        )}
-
-                        {isAdmin && ['PENDING_APPROVAL', 'SENT_TO_SUPPLIER', 'PARTIALLY_RECEIVED', 'FULLY_RECEIVED'].includes(row.status) && (
-                            <button
-                                type="button"
-                                onClick={async () => {
-                                    try {
-                                        const res = await axiosInstance.get(`/purchase-orders/${row._id}`);
-                                        if (res.data?.success && res.data.data) {
-                                            setEditPo(res.data.data);
-                                        } else {
-                                            setEditPo(row);
-                                        }
-                                    } catch {
-                                        setEditPo(row);
-                                    }
-                                    setIsCreatePoOpen(true);
-                                }}
-                                className="text-gray-500 hover:text-amber-600 mr-1.5 cursor-pointer"
-                                title="Edit Purchase Order"
-                            >
-                                <Pencil size={14} />
                             </button>
                         )}
 
@@ -1030,38 +1054,6 @@ export default function ProcurementPage() {
                     </span>
                 );
             }
-        },
-        {
-            header: 'ACTIONS',
-            render: (row) => (
-                <div className="flex items-center gap-2">
-                    <button
-                        type="button"
-                        onClick={() => {
-                            setViewRecord(row);
-                            setIsDetailModalOpen(true);
-                        }}
-                        className="text-gray-500 hover:text-blue-600 mr-1.5 cursor-pointer"
-                        title="View GRN Details"
-                    >
-                        <Eye size={14} />
-                    </button>
-                    {isAdmin && (
-                        <button
-                            type="button"
-                            onClick={() => {
-                                setEditGrn(row);
-                                setSelectedPoForGrn(row.purchaseOrder);
-                                setIsGrnPanelOpen(true);
-                            }}
-                            className="text-gray-500 hover:text-amber-600 mr-1.5 cursor-pointer"
-                            title="Edit Goods Receipt Note (Tenant Admin Only)"
-                        >
-                            <Pencil size={14} />
-                        </button>
-                    )}
-                </div>
-            )
         }
     ];
 
@@ -1491,7 +1483,8 @@ export default function ProcurementPage() {
             key: 'purchase-orders',
             label: 'Purchase Orders',
             resourcePath: '/purchase-orders',
-            columns: poColumns
+            columns: poColumns,
+            onView: openPoView
         },
         {
             key: 'supplier-outstanding',
@@ -1500,7 +1493,11 @@ export default function ProcurementPage() {
             columns: supplierOutstandingColumns,
             availableStatuses: ['All Statuses', 'Outstanding', 'Overdue', 'Paid'],
             isDeletable: false,
-            isEditable: false
+            isEditable: false,
+            onView: (row) => {
+                if (row.grnId) openGrnView(row.grnId);
+                else if (row.poId) openPoView(row.poId);
+            }
         },
         {
             key: 'grns',
@@ -1508,7 +1505,8 @@ export default function ProcurementPage() {
             resourcePath: '/grns',
             columns: grnColumns,
             isDeletable: false,
-            isEditable: false
+            isEditable: false,
+            onView: openGrnView
         },
         {
             key: 'purchase-register',
@@ -1587,8 +1585,21 @@ export default function ProcurementPage() {
                 onClose={() => {
                     setIsCreatePoOpen(false);
                     setEditPo(null);
+                    if (returnToView?.type === 'PO') {
+                        setViewRecord(returnToView.record);
+                        setViewTabKey('purchase-orders');
+                        setIsDetailModalOpen(true);
+                        setReturnToView(null);
+                    }
                 }}
-                onSuccess={() => setRefreshKey((prev) => prev + 1)}
+                onSuccess={async () => {
+                    setRefreshKey((prev) => prev + 1);
+                    if (returnToView?.type === 'PO' && returnToView.record?._id) {
+                        const targetId = returnToView.record._id;
+                        setReturnToView(null);
+                        await openPoView(targetId);
+                    }
+                }}
             />
 
             {/* Create / Edit GRN Panel */}
@@ -1598,10 +1609,23 @@ export default function ProcurementPage() {
                     setIsGrnPanelOpen(false);
                     setSelectedPoForGrn(null);
                     setEditGrn(null);
+                    if (returnToView?.type === 'GRN') {
+                        setViewRecord(returnToView.record);
+                        setViewTabKey('grns');
+                        setIsDetailModalOpen(true);
+                        setReturnToView(null);
+                    }
                 }}
                 po={selectedPoForGrn}
                 editGrn={editGrn}
-                onSuccess={() => setRefreshKey((prev) => prev + 1)}
+                onSuccess={async () => {
+                    setRefreshKey((prev) => prev + 1);
+                    if (returnToView?.type === 'GRN' && returnToView.record?._id) {
+                        const targetId = returnToView.record._id;
+                        setReturnToView(null);
+                        await openGrnView(targetId);
+                    }
+                }}
             />
 
             {/* Print & Download PO Document Modal */}
@@ -1619,8 +1643,10 @@ export default function ProcurementPage() {
                     setViewRecord(null);
                 }}
                 record={viewRecord}
-                tabKey={activeTab}
-                tabLabel={activeTab === 'purchase-orders' ? 'Purchase Order' : 'Goods Receipt Note'}
+                tabKey={viewTabKey}
+                tabLabel={viewTabKey === 'purchase-orders' ? 'Purchase Order' : 'Goods Receipt Note'}
+                canEdit={viewTabKey === 'grns' ? isAdmin : canEditPo(viewRecord)}
+                onEdit={(viewTabKey === 'grns' ? isAdmin : canEditPo(viewRecord)) ? handleEditFromViewModal : null}
             />
 
             {/* Record PO Payment Modal */}

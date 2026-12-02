@@ -1,10 +1,12 @@
 import { create } from 'zustand';
 import Cookies from 'js-cookie';
-import axiosInstance from '../api/axiosInstance';
+import axiosInstance, { cancelAllPendingRequests } from '../api/axiosInstance';
 import toast from 'react-hot-toast';
 
 const TOKEN_COOKIE_NAME = 'polysack_token';
 const USER_STORAGE_KEY = 'polysack_user';
+export const LOGOUT_BROADCAST_KEY = 'polysack_logout_event';
+export const LOGOUT_BROADCAST_CHANNEL = 'polysack_auth';
 
 // Helper to base64-decode JWT payload client-side without external library
 const decodeJwtPayload = (token) => {
@@ -130,15 +132,39 @@ export const useAuthStore = create((set, get) => ({
 
     /**
      * Logout Action
-     * Clears cookies, localStorage, resets state
+     * Cancels pending requests, clears cookies/storage/session state, broadcasts to other tabs
      */
-    logout: () => {
+    logout: async ({ silent = false, fromBroadcast = false } = {}) => {
+        cancelAllPendingRequests();
+
         Cookies.remove(TOKEN_COOKIE_NAME);
         Cookies.remove('token');
         if (typeof window !== 'undefined') {
             localStorage.removeItem('token');
             localStorage.removeItem('polysack_token');
             localStorage.removeItem(USER_STORAGE_KEY);
+            try {
+                sessionStorage.clear();
+            } catch {
+                // Ignore storage errors
+            }
+            window.dispatchEvent(new CustomEvent('app:logout'));
+            if (!fromBroadcast) {
+                try {
+                    localStorage.setItem(LOGOUT_BROADCAST_KEY, String(Date.now()));
+                } catch {
+                    // Ignore storage errors
+                }
+                if (typeof BroadcastChannel !== 'undefined') {
+                    try {
+                        const bc = new BroadcastChannel(LOGOUT_BROADCAST_CHANNEL);
+                        bc.postMessage({ type: 'LOGOUT' });
+                        bc.close();
+                    } catch {
+                        // Ignore BroadcastChannel errors
+                    }
+                }
+            }
         }
 
         set({
@@ -148,7 +174,9 @@ export const useAuthStore = create((set, get) => ({
             isLoading: false
         });
 
-        toast.success('Logged out successfully.');
+        if (!silent) {
+            toast.success('You have been signed out.');
+        }
     },
 
     /**

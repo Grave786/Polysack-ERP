@@ -4,6 +4,13 @@ const RawMaterial = require('../models/rawMaterial.model');
 const FinishedGood = require('../models/finishedGood.model');
 const Location = require('../models/location.model');
 const { checkAndTriggerLowStockAlert } = require('../services/notification.service');
+const { isRollTrackedMaterial } = require('../utils/rollStockHelper');
+const {
+    buildUnifiedRollRegister,
+    validateAndNormalizeRollPayload,
+    createManualFabricRollCore,
+    getNextRollCode
+} = require('../services/fabricRoll.service');
 
 /**
  * Core internal helper to process stock transactions and update item currentStock
@@ -21,6 +28,8 @@ const executeStockTransactionCore = async (params, sessionOption = {}) => {
         toLocation,
         batchNumber,
         notes,
+        isStockOnlyCorrection = false,
+        rollAdjustments = [],
         performedBy
     } = params;
 
@@ -141,6 +150,8 @@ const executeStockTransactionCore = async (params, sessionOption = {}) => {
         toLocation: toLocation || null,
         batchNumber,
         notes,
+        isStockOnlyCorrection: Boolean(isStockOnlyCorrection),
+        rollAdjustments: Array.isArray(rollAdjustments) ? rollAdjustments : [],
         performedBy
     }], sessionOption);
 
@@ -191,17 +202,21 @@ const createStockTransaction = async (req, res) => {
         fromLocation,
         toLocation,
         batchNumber,
-        notes
+        notes,
+        rollsToAdd = [],
+        rollDeductions = [],
+        isStockOnlyCorrection = false,
+        source = 'MANUAL_ADJUSTMENT'
     } = req.body;
 
     const effectiveRefNumber = referenceNumber && referenceNumber.trim()
         ? referenceNumber.trim()
         : `ADJ-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
 
-    if (!itemType || !item || !transactionType || !quantity) {
+    if (!itemType || !item || !transactionType) {
         return res.status(400).json({
             success: false,
-            message: 'Please provide all required fields: itemType, item, transactionType, and quantity.'
+            message: 'Please provide all required fields: itemType, item, and transactionType.'
         });
     }
 
@@ -209,6 +224,133 @@ const createStockTransaction = async (req, res) => {
         return res.status(400).json({
             success: false,
             message: 'Reason / Remarks (notes) are strictly required for manual stock adjustments.'
+        });
+    }
+
+    let isRollTracked = false;
+    let validatedRollsToAdd = [];
+    let validatedRollDeductions = [];
+    let effectiveQuantity = Number(quantity);
+    let effectiveToLocation = toLocation;
+
+    if (source === 'MANUAL_ADJUSTMENT' && itemType === 'RAW_MATERIAL' && (transactionType === 'ADJUSTMENT' || transactionType === 'STOCK_OUT')) {
+        const rmDoc = await RawMaterial.findOne({ _id: item, tenant: tenantId })
+            .populate('category', 'name')
+            .lean();
+        if (!rmDoc) {
+            return res.status(404).json({ success: false, message: 'Selected Raw Material not found.' });
+        }
+        isRollTracked = isRollTrackedMaterial(rmDoc);
+
+        if (isRollTracked && transactionType === 'ADJUSTMENT') {
+            if (!Array.isArray(rollsToAdd) || rollsToAdd.length === 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Rolls required for roll tracked fabric. Please add at least one roll.'
+                });
+            }
+            let totalAddedKg = 0;
+            for (let i = 0; i < rollsToAdd.length; i++) {
+                const validated = validateAndNormalizeRollPayload({
+                    ...rollsToAdd[i],
+                    rawMaterial: item,
+                    notes: rollsToAdd[i].notes || `Stock adjustment (${effectiveRefNumber}): ${notes.trim()}`
+                });
+                if (validated.error) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Roll #${i + 1}: ${validated.error}`
+                    });
+                }
+                validatedRollsToAdd.push(validated.data);
+                totalAddedKg += Number(validated.data.netWeightKg || 0);
+            }
+            effectiveQuantity = Number(totalAddedKg.toFixed(3));
+            effectiveToLocation = effectiveToLocation || validatedRollsToAdd[0]?.location || null;
+        } else if (isRollTracked && transactionType === 'STOCK_OUT') {
+            if (isStockOnlyCorrection) {
+                const roleName = String(req.user?.roleName || req.user?.role?.name || req.user?.role || '').toLowerCase();
+                const isAdminUser = Boolean(
+                    req.user?.isSuperAdmin ||
+                    req.user?.isTenantAdmin ||
+                    roleName === 'admin' ||
+                    roleName === 'tenant admin' ||
+                    roleName === 'tenant_admin' ||
+                    roleName === 'super admin' ||
+                    roleName === 'super_admin'
+                );
+                if (!isAdminUser) {
+                    return res.status(403).json({
+                        success: false,
+                        message: 'Only Tenant Admins can perform a non-roll-specific stock-only correction.'
+                    });
+                }
+            } else {
+                const requestedDeductions = Array.isArray(rollDeductions)
+                    ? rollDeductions.filter((d) => Number(d.quantityKg) > 0)
+                    : [];
+                if (requestedDeductions.length === 0) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Please enter deduction quantities for at least one roll, or enable stock-only correction.'
+                    });
+                }
+
+                const allRolls = await buildUnifiedRollRegister(tenantId);
+                let totalDeductKg = 0;
+                for (const d of requestedDeductions) {
+                    const rollIdStr = String(d.rollId || d._id || '');
+                    const matched = allRolls.find((r) => String(r._id) === rollIdStr || String(r.rollId) === rollIdStr);
+                    if (!matched) {
+                        return res.status(404).json({
+                            success: false,
+                            message: `Roll "${d.rollNo || rollIdStr}" not found.`
+                        });
+                    }
+                    const belongsToItem = String(matched.rawMaterialId || '') === String(item) ||
+                        (Array.isArray(matched.rawMaterialIds) && matched.rawMaterialIds.includes(String(item)));
+                    if (!belongsToItem) {
+                        return res.status(400).json({
+                            success: false,
+                            message: `Roll "${matched.rollNo}" does not belong to the selected raw material.`
+                        });
+                    }
+                    if (matched.stockStatus === 'OUT_OF_STOCK' || matched.stockStatus === 'DAMAGED') {
+                        return res.status(400).json({
+                            success: false,
+                            message: `Roll "${matched.rollNo}" cannot be deducted (${matched.statusReason || matched.stockStatus}).`
+                        });
+                    }
+                    const deductKg = Number(d.quantityKg);
+                    if (!Number.isFinite(deductKg) || deductKg <= 0) {
+                        return res.status(400).json({
+                            success: false,
+                            message: `Invalid deduction quantity for roll "${matched.rollNo}".`
+                        });
+                    }
+                    if (deductKg > Number(matched.remainingWeightKg || 0) + 0.001) {
+                        return res.status(400).json({
+                            success: false,
+                            message: `Roll "${matched.rollNo}" has only ${matched.remainingWeightKg} Kg remaining; cannot deduct ${deductKg} Kg.`
+                        });
+                    }
+                    validatedRollDeductions.push({
+                        rollId: matched._id,
+                        source: matched.source || 'GRN',
+                        rollNo: matched.rollNo,
+                        quantityKg: Number(deductKg.toFixed(3))
+                    });
+                    totalDeductKg += deductKg;
+                }
+                effectiveQuantity = Number(totalDeductKg.toFixed(3));
+            }
+        }
+    }
+
+    if (!effectiveQuantity || isNaN(effectiveQuantity) || effectiveQuantity <= 0) {
+        return res.status(400).json({
+            success: false,
+            message: 'Adjustment quantity must be a valid non-zero number.'
         });
     }
 
@@ -224,6 +366,31 @@ const createStockTransaction = async (req, res) => {
 
     try {
         const sessionOption = useTransaction ? { session } : {};
+        const userId = req.user._id || req.user.id;
+        let createdRollAdjustments = [];
+
+        if (isRollTracked && transactionType === 'ADJUSTMENT' && validatedRollsToAdd.length > 0) {
+            const baseCode = await getNextRollCode(tenantId);
+            const baseNumMatch = String(baseCode).match(/(\d+)$/);
+            let nextNum = baseNumMatch ? parseInt(baseNumMatch[1], 10) : 1;
+
+            for (const rollPayload of validatedRollsToAdd) {
+                const codeStr = rollPayload.code || `ROLL-${String(nextNum++).padStart(3, '0')}`;
+                const createdRoll = await createManualFabricRollCore({
+                    tenantId,
+                    userId,
+                    payload: rollPayload,
+                    sessionOption,
+                    codeOverride: codeStr
+                });
+                createdRollAdjustments.push({
+                    rollId: createdRoll._id,
+                    source: 'MANUAL',
+                    rollNo: createdRoll.rollNo,
+                    quantityKg: createdRoll.netWeightKg
+                });
+            }
+        }
 
         const result = await executeStockTransactionCore({
             tenantId,
@@ -231,12 +398,14 @@ const createStockTransaction = async (req, res) => {
             itemType,
             item,
             transactionType,
-            quantity,
+            quantity: effectiveQuantity,
             fromLocation,
-            toLocation,
+            toLocation: effectiveToLocation,
             batchNumber,
-            notes,
-            performedBy: req.user._id || req.user.id
+            notes: isStockOnlyCorrection ? `[Stock-only correction] ${notes.trim()}` : notes,
+            isStockOnlyCorrection: Boolean(isStockOnlyCorrection),
+            rollAdjustments: transactionType === 'ADJUSTMENT' ? createdRollAdjustments : validatedRollDeductions,
+            performedBy: userId
         }, sessionOption);
 
         if (useTransaction && session) {

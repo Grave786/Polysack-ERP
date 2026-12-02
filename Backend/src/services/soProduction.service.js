@@ -22,7 +22,7 @@ const convertSoQtyToBags = (qty, unit, finishedGood, bomDoc = null) => {
 
     if (['pcs', 'pc', 'bags', 'bag', 'units', 'unit', ''].includes(u)) {
         return {
-            convertedBags: numQty,
+            convertedBags: Math.round(numQty),
             hasConversion: true,
             isDirectCountUnit: true,
             conversionNote: ''
@@ -33,7 +33,7 @@ const convertSoQtyToBags = (qty, unit, finishedGood, bomDoc = null) => {
         const avgKg = getAvgBagWeightKg(finishedGood, bomDoc);
         if (avgKg && avgKg > 0) {
             return {
-                convertedBags: Math.ceil(numQty / avgKg),
+                convertedBags: Math.round(numQty / avgKg),
                 hasConversion: true,
                 isDirectCountUnit: false,
                 conversionNote: `Converted from ${numQty.toLocaleString('en-IN')} Kg (~${(avgKg * 1000).toFixed(0)}g/bag)`
@@ -115,7 +115,7 @@ const recomputeSalesOrderProductionStatus = async (salesOrderId, tenantId, sessi
 
     (salesOrder.items || []).forEach((item, idx) => {
         const lineWOs = linkedWOs.filter((wo) => doesWoMatchSoLine(wo, item, idx));
-        const plannedBags = lineWOs.reduce((sum, wo) => sum + Number(wo.targetPcs ?? wo.targetQuantity ?? 0), 0);
+        const plannedBags = Math.round(lineWOs.reduce((sum, wo) => sum + Number(wo.targetPcs ?? wo.targetQuantity ?? 0), 0));
         const plannedSoConv = convertBagsToSoUnit(plannedBags, item.unit, item.finishedGood);
         const plannedInSoUnit = plannedSoConv.hasConversion && plannedSoConv.convertedQty !== null
             ? plannedSoConv.convertedQty
@@ -124,13 +124,23 @@ const recomputeSalesOrderProductionStatus = async (salesOrderId, tenantId, sessi
 
         if (plannedBags > 0) anyLinePlanned = true;
 
-        const conv = convertSoQtyToBags(item.quantity, item.unit, item.finishedGood);
-        const requiredBags = conv.hasConversion && conv.convertedBags !== null
-            ? conv.convertedBags
-            : Number(item.quantity || 0);
+        const isKgUnit = ['kg', 'kgs', 'kilogram', 'kilograms'].includes(String(item.unit || '').trim().toLowerCase());
+        const avgKg = isKgUnit ? getAvgBagWeightKg(item.finishedGood) : null;
+        if (isKgUnit && avgKg && avgKg > 0) {
+            const remKg = Math.max(0, Number(item.quantity || 0) - plannedInSoUnit);
+            const remBags = Math.round(remKg / avgKg);
+            if (remBags > 0) {
+                allLinesFullyPlanned = false;
+            }
+        } else {
+            const conv = convertSoQtyToBags(item.quantity, item.unit, item.finishedGood);
+            const requiredBags = conv.hasConversion && conv.convertedBags !== null
+                ? conv.convertedBags
+                : Math.round(Number(item.quantity || 0));
 
-        if (plannedBags < requiredBags) {
-            allLinesFullyPlanned = false;
+            if (plannedBags < requiredBags) {
+                allLinesFullyPlanned = false;
+            }
         }
     });
 
@@ -274,26 +284,35 @@ const getPendingProductionLinesCore = async (tenantId, queryParams = {}) => {
 
             const lineId = getSoLineId(item, idx);
             const lineWOs = soWOs.filter((wo) => doesWoMatchSoLine(wo, item, idx));
-            const plannedBags = lineWOs.reduce((sum, wo) => sum + Number(wo.targetPcs ?? wo.targetQuantity ?? 0), 0);
+            const plannedBags = Math.round(lineWOs.reduce((sum, wo) => sum + Number(wo.targetPcs ?? wo.targetQuantity ?? 0), 0));
 
             const orderedQty = Number(item.quantity || 0);
             const unit = item.unit || fg.uom?.symbol || fg.uom?.name || 'Pcs';
             const fgBom = bomByFgId.get(String(fg._id)) || null;
             const bagSpec = resolveBagWeightSpec(fg, fgBom);
             const conv = convertSoQtyToBags(orderedQty, unit, fg, fgBom);
-            const orderedBags = conv.hasConversion && conv.convertedBags !== null ? conv.convertedBags : orderedQty;
-            const remainingQty = Math.max(0, Number((orderedBags - plannedBags).toFixed(3)));
+            const orderedBags = conv.hasConversion && conv.convertedBags !== null ? Math.round(conv.convertedBags) : Math.round(orderedQty);
             const plannedInSoConv = convertBagsToSoUnit(plannedBags, unit, fg, fgBom);
             const plannedInSoUnit = plannedInSoConv.hasConversion && plannedInSoConv.convertedQty !== null ? plannedInSoConv.convertedQty : plannedBags;
-            const remainingInSoUnit = ['kg', 'kgs', 'kilogram', 'kilograms'].includes(String(unit || '').toLowerCase())
+            const isKgUnit = ['kg', 'kgs', 'kilogram', 'kilograms'].includes(String(unit || '').toLowerCase());
+            const remainingInSoUnit = isKgUnit
                 ? Math.max(0, Number((orderedQty - plannedInSoUnit).toFixed(2)))
-                : remainingQty;
+                : Math.max(0, Math.round(orderedBags - plannedBags));
+            const remainingQty = (isKgUnit && bagSpec?.weightKg && bagSpec.weightKg > 0)
+                ? Math.max(0, Math.round(remainingInSoUnit / bagSpec.weightKg))
+                : Math.max(0, Math.round(orderedBags - plannedBags));
             const plannedKg = bagSpec?.weightKg ? Number((plannedBags * bagSpec.weightKg).toFixed(2)) : 0;
             const remainingKg = bagSpec?.weightKg ? Number((remainingQty * bagSpec.weightKg).toFixed(2)) : 0;
 
             if (remainingQty <= 0) return;
 
-            const soProdStatus = so.productionStatus || 'Not Planned';
+            const hasInProgressWo = lineWOs.some((wo) => wo.status === 'IN_PROGRESS');
+            const computedLineProdStatus = hasInProgressWo
+                ? 'In Production'
+                : (plannedBags <= 0
+                    ? 'Not Planned'
+                    : (remainingQty > 0 ? 'Partially Planned' : 'Fully Planned'));
+            const soProdStatus = computedLineProdStatus;
             if (productionStatus && productionStatus !== 'All' && productionStatus !== 'All Statuses' && soProdStatus !== productionStatus) {
                 return;
             }
@@ -304,7 +323,7 @@ const getPendingProductionLinesCore = async (tenantId, queryParams = {}) => {
             if (isOverdue) overdueSoIds.add(String(so._id));
             if (soWOs.length === 0) noWoSoIds.add(String(so._id));
 
-            const fgStock = Number(fg.currentStock || 0);
+            const fgStock = Math.round(Number(fg.currentStock || 0));
             const shortfall = Math.max(0, remainingQty - fgStock);
 
             const gsmVal = fg.fabricGSM ?? fg.gsm ?? null;

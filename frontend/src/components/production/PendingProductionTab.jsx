@@ -3,7 +3,6 @@ import {
     Search,
     RefreshCw,
     Plus,
-    Eye,
     Download,
     AlertTriangle,
     CheckCircle2,
@@ -18,6 +17,8 @@ import axiosInstance from '../../api/axiosInstance';
 import { formatDate } from '../../utils/dateUtils';
 import { useAuthStore } from '../../store/authStore';
 import { hasModulePermission, isTenantAdmin, checkIsSuperAdmin } from '../../utils/permissionUtils';
+import FullTitleCell from '../shared/FullTitleCell';
+import ClickableRow from '../shared/ClickableRow';
 
 const PROD_STATUS_BADGE = {
     'Not Planned': 'bg-slate-100 text-slate-700 border-slate-300',
@@ -249,16 +250,16 @@ export default function PendingProductionTab({
                     <table className="w-full text-left border-collapse text-xs">
                         <thead>
                             <tr className="bg-table-header-bg border-b border-border text-[10px] font-bold uppercase tracking-wider text-table-header-text">
-                                <th className="p-3">SO Number</th>
-                                <th className="p-3">Customer</th>
-                                <th className="p-3">Finished Bag</th>
-                                <th className="p-3 text-right">Ordered</th>
-                                <th className="p-3 text-right">Planned</th>
-                                <th className="p-3 text-right">Remaining to Plan</th>
-                                <th className="p-3">FG Stock</th>
-                                <th className="p-3">Delivery Due</th>
-                                <th className="p-3">Production Status</th>
-                                <th className="p-3 text-right">Actions</th>
+                                <th className="p-3 sticky left-0 z-20 bg-table-header-bg shadow-[2px_0_5px_-2px_rgba(0,0,0,0.08)] whitespace-nowrap">SO Number</th>
+                                <th className="p-3 whitespace-nowrap">Customer</th>
+                                <th className="p-3 whitespace-nowrap">Finished Bag</th>
+                                <th className="p-3 text-right whitespace-nowrap">Ordered</th>
+                                <th className="p-3 text-right whitespace-nowrap">Planned</th>
+                                <th className="p-3 text-right whitespace-nowrap">Remaining to Plan</th>
+                                <th className="p-3 whitespace-nowrap">FG Stock</th>
+                                <th className="p-3 whitespace-nowrap">Delivery Due</th>
+                                <th className="p-3 whitespace-nowrap">Production Status</th>
+                                <th className="p-3 text-right sticky right-0 z-20 bg-table-header-bg shadow-[-4px_0_8px_-4px_rgba(0,0,0,0.12)] whitespace-nowrap">Actions</th>
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-border/50">
@@ -280,39 +281,47 @@ export default function PendingProductionTab({
                                     const badgeCls = PROD_STATUS_BADGE[line.productionStatus] || PROD_STATUS_BADGE['Not Planned'];
                                     const stockCovers = line.fgCurrentStock >= line.remainingQuantity;
                                     return (
-                                        <tr key={line._id} className="hover:bg-app-bg/50 transition-colors">
-                                            <td className="p-3 whitespace-nowrap">
+                                        <ClickableRow
+                                            key={line._id}
+                                            row={line}
+                                            onOpen={(l) => setDetailLine(l)}
+                                            ariaLabel={`Open ${line.soNumber || 'Sales Order'}`}
+                                            className="group hover:bg-app-bg/60 transition-colors"
+                                        >
+                                            <td className="p-3 align-top whitespace-nowrap sticky left-0 z-10 bg-card-bg group-hover:bg-app-bg shadow-[2px_0_5px_-2px_rgba(0,0,0,0.08)]">
                                                 <span className="font-mono font-bold text-primary">{line.soNumber}</span>
                                                 <span className="block text-[10px] text-text-muted">
                                                     Line {line.lineIndex} of {line.totalLines}
                                                 </span>
                                             </td>
-                                            <td className="p-3">
-                                                <div className="font-bold text-text-main">{line.customer?.companyName || line.customer?.name || '-'}</div>
+                                            <td className="p-3 align-top">
+                                                <div className="min-w-[140px] max-w-[220px] font-bold text-text-main whitespace-normal break-words leading-snug">
+                                                    {line.customer?.companyName || line.customer?.name || '-'}
+                                                </div>
                                                 {line.customer?.code && (
                                                     <span className="text-[10px] font-mono text-text-muted">{line.customer.code}</span>
                                                 )}
                                             </td>
-                                            <td className="p-3 max-w-[260px]">
-                                                <div className="font-mono text-[10.5px] font-bold text-primary">{line.finishedGood?.code}</div>
-                                                <div className="font-semibold text-text-main whitespace-normal break-words line-clamp-2">
-                                                    {line.finishedGood?.name}
-                                                </div>
+                                            <td className="p-3 align-top">
+                                                <FullTitleCell
+                                                    code={line.finishedGood?.code}
+                                                    title={line.finishedGood?.name}
+                                                />
                                             </td>
-                                            <td className="p-3 text-right font-mono whitespace-nowrap">
+                                            <td className="p-3 align-top text-right font-mono tabular-nums whitespace-nowrap">
                                                 <span className="font-semibold text-text-main">
                                                     {line.orderedQuantity.toLocaleString('en-IN')} {line.orderedUnit}
                                                 </span>
                                             </td>
-                                            <td className="p-3 text-right font-mono whitespace-nowrap text-text-muted">
+                                            <td className="p-3 align-top text-right font-mono tabular-nums whitespace-nowrap text-text-muted">
                                                 {line.plannedQuantity.toLocaleString('en-IN')}
                                             </td>
-                                            <td className="p-3 text-right whitespace-nowrap">
+                                            <td className="p-3 align-top text-right tabular-nums whitespace-nowrap">
                                                 <span className="inline-flex px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300 font-mono font-extrabold">
                                                     {line.remainingQuantity.toLocaleString('en-IN')} {['Pcs', 'Bags'].includes(line.orderedUnit) ? line.orderedUnit : 'Bags'}
                                                 </span>
                                             </td>
-                                            <td className="p-3 whitespace-nowrap">
+                                            <td className="p-3 align-top tabular-nums whitespace-nowrap">
                                                 <div className={`font-mono font-bold ${stockCovers ? 'text-emerald-700' : 'text-amber-700'}`}>
                                                     {stockCovers ? `Stock available: ${line.fgCurrentStock.toLocaleString('en-IN')}` : `${line.fgCurrentStock.toLocaleString('en-IN')} in stock`}
                                                 </div>
@@ -322,7 +331,7 @@ export default function PendingProductionTab({
                                                     </span>
                                                 )}
                                             </td>
-                                            <td className="p-3 whitespace-nowrap">
+                                            <td className="p-3 align-top tabular-nums whitespace-nowrap">
                                                 <span className="font-mono font-semibold text-text-main block">
                                                     {formatDate(line.deliveryDue)}
                                                 </span>
@@ -337,21 +346,13 @@ export default function PendingProductionTab({
                                                     </span>
                                                 )}
                                             </td>
-                                            <td className="p-3 whitespace-nowrap">
+                                            <td className="p-3 align-top whitespace-nowrap">
                                                 <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badgeCls}`}>
                                                     {line.productionStatus}
                                                 </span>
                                             </td>
-                                            <td className="p-3 text-right whitespace-nowrap">
+                                            <td className="p-3 align-top text-right whitespace-nowrap sticky right-0 z-10 bg-card-bg group-hover:bg-app-bg shadow-[-4px_0_8px_-4px_rgba(0,0,0,0.12)]">
                                                 <div className="flex items-center justify-end gap-1.5">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setDetailLine(line)}
-                                                        className="p-1.5 text-text-muted hover:text-primary rounded-md hover:bg-app-bg transition-colors cursor-pointer"
-                                                        title="View SO & Linked Work Orders"
-                                                    >
-                                                        <Eye size={14} />
-                                                    </button>
                                                     <button
                                                         type="button"
                                                         disabled={!canCreateWo}
@@ -364,7 +365,7 @@ export default function PendingProductionTab({
                                                     </button>
                                                 </div>
                                             </td>
-                                        </tr>
+                                        </ClickableRow>
                                     );
                                 })
                             )}

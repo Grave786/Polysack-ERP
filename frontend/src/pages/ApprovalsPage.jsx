@@ -7,7 +7,6 @@ import {
     Clock,
     Search,
     RefreshCw,
-    Eye,
     Check,
     X,
     AlertCircle,
@@ -25,6 +24,8 @@ import { useAuthStore } from '../store/authStore';
 import { hasApprovalPermission, isTenantAdmin, checkIsSuperAdmin } from '../utils/permissionUtils';
 import toast from 'react-hot-toast';
 import { formatDate, formatDateTime } from '../utils/dateUtils';
+import ApprovalItemModal from '../components/approvals/ApprovalItemModal';
+import ClickableRow from '../components/shared/ClickableRow';
 
 // ── IST Date Formatting Helpers (Strictly NO toISOString) ─────────────────────
 const formatISTDate = (dateVal) => {
@@ -59,13 +60,14 @@ export default function ApprovalsPage() {
 
     const [searchParams, setSearchParams] = useSearchParams();
     const highlightId = searchParams.get('id') || '';
+    const initialType = searchParams.get('type') || 'All';
 
     const [activeTab, setActiveTab] = useState('Pending'); // 'Pending' | 'Approved' | 'Rejected'
     const [approvals, setApprovals] = useState([]);
     const [pendingCount, setPendingCount] = useState(0);
     const [isLoading, setIsLoading] = useState(true);
     const [searchQuery, setSearchQuery] = useState('');
-    const [typeFilter, setTypeFilter] = useState('All');
+    const [typeFilter, setTypeFilter] = useState(initialType);
     const [pagination, setPagination] = useState({ page: 1, limit: 20, total: 0, pages: 1 });
 
     // Modals state
@@ -424,8 +426,11 @@ export default function ApprovalsPage() {
                                     const isRequester = String(row.requestedBy?._id || row.requestedBy) === String(user?._id);
 
                                     return (
-                                        <tr
+                                        <ClickableRow
                                             key={row._id}
+                                            row={row}
+                                            onOpen={handleOpenView}
+                                            ariaLabel={`Open ${row.approvalNo || row.referenceNo || 'approval'}`}
                                             className={`hover:bg-app-bg/50 transition-colors ${isHighlighted ? 'bg-primary/10 border-l-4 border-l-primary' : ''}`}
                                         >
                                             <td className="py-3 px-4 font-mono font-bold text-primary whitespace-nowrap">
@@ -472,16 +477,6 @@ export default function ApprovalsPage() {
                                             </td>
                                             <td className="py-3 px-4 whitespace-nowrap text-right">
                                                 <div className="inline-flex items-center gap-1.5 justify-end">
-                                                    {/* View button */}
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => handleOpenView(row)}
-                                                        className="p-1.5 text-text-muted hover:text-sky-600 rounded-md hover:bg-sky-50 transition-colors cursor-pointer"
-                                                        title="View Details"
-                                                    >
-                                                        <Eye size={14} />
-                                                    </button>
-
                                                     {/* Approve button (for Pending & authorized decider; WO is Tenant Admin only) */}
                                                     {row.status === 'Pending' && (row.type === 'WO' ? isAdmin : canDecide) && (
                                                         <button
@@ -524,7 +519,7 @@ export default function ApprovalsPage() {
                                                     )}
                                                 </div>
                                             </td>
-                                        </tr>
+                                        </ClickableRow>
                                     );
                                 })
                             )}
@@ -674,496 +669,14 @@ export default function ApprovalsPage() {
                 </div>
             )}
 
-            {/* ─── Modal 2: View Full Approval & NSL Details ──────────────────── */}
-            {viewRecord && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150 font-sans">
-                    <div className="fixed inset-0" onClick={() => setViewRecord(null)} />
-                    <div className="relative z-10 w-full max-w-2xl bg-card-bg border border-border rounded-2xl shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150 max-h-[90vh] flex flex-col">
-                        <div className="px-5 py-4 bg-sidebar-bg text-sidebar-text-active border-b border-sidebar-hover flex items-center justify-between shrink-0">
-                            <div className="flex items-center gap-2.5">
-                                <div className="p-2 bg-primary/20 text-primary-light rounded-xl">
-                                    <CheckSquare size={18} className="text-white" />
-                                </div>
-                                <div>
-                                    <h3 className="text-sm font-extrabold text-sidebar-text-active flex items-center gap-2">
-                                        <span>{viewRecord.approvalNo}</span>
-                                        <span className="text-xs font-normal text-sidebar-text">({viewRecord.referenceNo})</span>
-                                    </h3>
-                                    <p className="text-[11px] text-sidebar-text">
-                                        Approval Type: {viewRecord.type} • Requested by {viewRecord.requestedBy?.name || 'Staff'} on {formatISTDateTime(viewRecord.createdAt)}
-                                    </p>
-                                </div>
-                            </div>
-                            <button
-                                type="button"
-                                onClick={() => setViewRecord(null)}
-                                className="p-1.5 text-sidebar-text hover:text-white rounded-lg hover:bg-sidebar-hover transition-colors cursor-pointer"
-                            >
-                                <X size={16} />
-                            </button>
-                        </div>
-
-                        <div className="p-5 overflow-y-auto space-y-4 text-xs font-sans flex-1">
-                            {/* Status & Timing Banner */}
-                            <div className="p-3 bg-app-bg border border-border rounded-xl flex items-center justify-between flex-wrap gap-2">
-                                <div className="flex items-center gap-2">
-                                    <span className="text-text-muted font-bold">Current Status:</span>
-                                    {renderStatusBadge(viewRecord.status)}
-                                </div>
-                                {viewRecord.decidedAt && (
-                                    <div className="text-[11px] text-text-muted">
-                                        Decided by <span className="font-bold text-text-main">{viewRecord.decidedBy?.name || 'Admin'}</span> on {formatISTDateTime(viewRecord.decidedAt)}
-                                    </div>
-                                )}
-                            </div>
-
-                            {/* Remarks / Rejection Reason Banner if decided */}
-                            {viewRecord.remarks && (
-                                <div className={`p-3 rounded-xl border text-xs ${viewRecord.status === 'Rejected' ? 'bg-rose-50 border-rose-200 text-rose-900' : 'bg-emerald-50 border-emerald-200 text-emerald-900'}`}>
-                                    <span className="font-extrabold uppercase tracking-wider block text-[10px] mb-0.5">
-                                        {viewRecord.status === 'Rejected' ? 'Rejection Reason' : 'Decision Remarks'}:
-                                    </span>
-                                    <p className="font-semibold">{viewRecord.remarks}</p>
-                                </div>
-                            )}
-
-                            {/* PO Reference Details */}
-                            {viewRecord.type === 'PO' && viewRecord.referenceId && (
-                                <div className="space-y-3">
-                                    <div className="text-[11px] font-extrabold uppercase tracking-widest text-text-muted border-b border-border pb-1">
-                                        Purchase Order Details
-                                    </div>
-
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-app-bg p-3.5 rounded-xl border border-border">
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Supplier</span>
-                                            <span className="font-extrabold text-text-main text-sm">
-                                                {viewRecord.referenceId.supplier?.companyName || viewRecord.referenceId.supplier?.name || 'Assigned Supplier'}
-                                            </span>
-                                            {(viewRecord.referenceId.supplier?.contactPerson || viewRecord.referenceId.supplier?.phone) && (
-                                                <div className="text-[11px] text-text-muted">
-                                                    {viewRecord.referenceId.supplier?.contactPerson} {viewRecord.referenceId.supplier?.phone ? `(${viewRecord.referenceId.supplier?.phone})` : ''}
-                                                </div>
-                                            )}
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Total Order Value</span>
-                                            <span className="font-mono font-extrabold text-primary text-sm">
-                                                ₹{Number(viewRecord.referenceId.totalValue || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">PO Date</span>
-                                            <span className="font-mono text-text-main font-semibold">
-                                                {formatISTDate(viewRecord.referenceId.poDate || viewRecord.referenceId.createdAt)}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Expected Delivery</span>
-                                            <span className="font-mono text-text-main font-semibold">
-                                                {formatISTDate(viewRecord.referenceId.expectedDelivery)}
-                                            </span>
-                                        </div>
-
-                                        {viewRecord.referenceId.deliveryLocation && (
-                                            <div className="sm:col-span-2">
-                                                <span className="text-[10px] uppercase font-bold text-text-muted block">Delivery Location</span>
-                                                <span className="text-text-main font-semibold">
-                                                    {viewRecord.referenceId.deliveryLocation?.name || viewRecord.referenceId.deliveryLocation?.code || '-'}
-                                                </span>
-                                            </div>
-                                        )}
-                                    </div>
-
-                                    {/* Items Table */}
-                                    {Array.isArray(viewRecord.referenceId.items) && viewRecord.referenceId.items.length > 0 && (
-                                        <div className="bg-app-bg rounded-xl border border-border overflow-hidden">
-                                            <div className="px-3 py-2 bg-card-bg border-b border-border text-[10px] font-bold uppercase tracking-wider text-text-muted">
-                                                Purchased Materials ({viewRecord.referenceId.items.length})
-                                            </div>
-                                            <table className="w-full text-left text-xs">
-                                                <thead>
-                                                    <tr className="border-b border-border text-[10px] uppercase text-text-muted font-bold">
-                                                        <th className="py-1.5 px-3">Item / Material</th>
-                                                        <th className="py-1.5 px-3">Qty</th>
-                                                        <th className="py-1.5 px-3">Rate (₹)</th>
-                                                        <th className="py-1.5 px-3 text-right">Amount (₹)</th>
-                                                    </tr>
-                                                </thead>
-                                                <tbody className="divide-y divide-border">
-                                                    {viewRecord.referenceId.items.map((it, idx) => (
-                                                        <tr key={idx} className="hover:bg-card-bg/40">
-                                                            <td className="py-1.5 px-3 font-semibold text-text-main">
-                                                                {it.rawMaterial?.name || it.rawMaterial?.code || 'Raw Material'}
-                                                            </td>
-                                                            <td className="py-1.5 px-3 font-mono">
-                                                                {it.orderedQuantity} {it.unit || 'Kg'}
-                                                            </td>
-                                                            <td className="py-1.5 px-3 font-mono">
-                                                                ₹{Number(it.ratePerUnit || 0).toLocaleString('en-IN')}
-                                                            </td>
-                                                            <td className="py-1.5 px-3 font-mono text-right font-bold">
-                                                                ₹{Number((it.orderedQuantity || 0) * (it.ratePerUnit || 0)).toLocaleString('en-IN')}
-                                                            </td>
-                                                        </tr>
-                                                    ))}
-                                                </tbody>
-                                            </table>
-                                        </div>
-                                    )}
-
-                                    {viewRecord.referenceId.notes && (
-                                        <div className="bg-app-bg p-3 rounded-xl border border-border">
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block mb-1">Notes & Terms</span>
-                                            <p className="text-xs text-text-main whitespace-pre-wrap font-sans">
-                                                {viewRecord.referenceId.notes}
-                                            </p>
-                                        </div>
-                                    )}
-                                </div>
-                            )}
-
-                            {/* NSL Reference Details */}
-                            {viewRecord.type === 'NSL' && viewRecord.referenceId && (
-                                <div className="space-y-3">
-                                    <div className="text-[11px] font-extrabold uppercase tracking-widest text-text-muted border-b border-border pb-1">
-                                        Order Enquiry / Sales Lead Details
-                                    </div>
-
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-app-bg p-3.5 rounded-xl border border-border">
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Customer / Prospect</span>
-                                            <span className="font-extrabold text-text-main text-sm">
-                                                {viewRecord.referenceId.newCustomerDetails?.company || viewRecord.referenceId.customer?.companyName || viewRecord.referenceId.customer?.name || viewRecord.referenceId.newCustomerDetails?.name || 'Prospect'}
-                                            </span>
-                                            {(viewRecord.referenceId.customer?.code || viewRecord.referenceId.newCustomerDetails?.phone) && (
-                                                <div className="text-[11px] text-text-muted">
-                                                    {viewRecord.referenceId.customer?.code || viewRecord.referenceId.newCustomerDetails?.phone}
-                                                </div>
-                                            )}
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Source & Enquiry Date</span>
-                                            <span className="font-semibold text-text-main">
-                                                {viewRecord.referenceId.source === 'Website' ? 'Website' : 'NSL'} • {formatISTDate(viewRecord.referenceId.enquiryDate || viewRecord.referenceId.createdAt)}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Product Category</span>
-                                            <span className="font-extrabold text-text-main">
-                                                {viewRecord.referenceId.productCategory || 'N/A'}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Total Quantity</span>
-                                            <span className="font-mono font-bold text-text-main">
-                                                {viewRecord.referenceId.totalOrderQuantity != null ? viewRecord.referenceId.totalOrderQuantity.toLocaleString('en-IN') : '-'} {viewRecord.referenceId.quantityUnit || 'Kg'}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Fabric & Lamination</span>
-                                            <span className="font-semibold text-text-main">
-                                                {[viewRecord.referenceId.materialQualityFabric, viewRecord.referenceId.fabricLaminationType].filter(Boolean).join(' | ') || '-'}
-                                            </span>
-                                        </div>
-
-                                        {viewRecord.referenceId.fabricGrammage && (
-                                            <div>
-                                                <span className="text-[10px] uppercase font-bold text-text-muted block">Grammage & Specs</span>
-                                                <span className="text-text-main font-semibold">
-                                                    {viewRecord.referenceId.fabricGrammage} GSM {viewRecord.referenceId.fabricWidthInch && viewRecord.referenceId.fabricLengthInch ? `(${viewRecord.referenceId.fabricWidthInch}" x ${viewRecord.referenceId.fabricLengthInch}")` : ''}
-                                                </span>
-                                            </div>
-                                        )}
-
-                                        {viewRecord.referenceId.expectedDeliveryDate && (
-                                            <div>
-                                                <span className="text-[10px] uppercase font-bold text-text-muted block">Expected Delivery</span>
-                                                <span className="font-mono text-text-main font-semibold">
-                                                    {formatISTDate(viewRecord.referenceId.expectedDeliveryDate)}
-                                                </span>
-                                            </div>
-                                        )}
-                                    </div>
-
-                                    {(viewRecord.referenceId.description || viewRecord.referenceId.remarks) && (
-                                        <div className="bg-app-bg p-3 rounded-xl border border-border">
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block mb-1">Requirement Notes & Specs</span>
-                                            <p className="text-xs text-text-main whitespace-pre-wrap font-sans">
-                                                {viewRecord.referenceId.description || viewRecord.referenceId.remarks}
-                                            </p>
-                                        </div>
-                                    )}
-                                </div>
-                            )}
-
-                            {/* Sales Order Reference Details */}
-                            {viewRecord.type === 'SO' && viewRecord.referenceId && (
-                                <div className="space-y-3">
-                                    <div className="text-[11px] font-extrabold uppercase tracking-widest text-text-muted border-b border-border pb-1">
-                                        Sales Order Details
-                                    </div>
-
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-app-bg p-3.5 rounded-xl border border-border">
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Customer</span>
-                                            <span className="font-extrabold text-text-main text-sm">
-                                                {viewRecord.referenceId.customer?.companyName || viewRecord.referenceId.customer?.name || 'Customer'}
-                                            </span>
-                                            {viewRecord.referenceId.customer?.code && (
-                                                <div className="text-[11px] text-text-muted font-mono">
-                                                    {viewRecord.referenceId.customer.code}
-                                                </div>
-                                            )}
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Grand Total</span>
-                                            <span className="font-mono font-extrabold text-primary text-sm">
-                                                ₹{Number(viewRecord.referenceId.grandTotal ?? viewRecord.referenceId.totalValue ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Order Date</span>
-                                            <span className="font-mono text-text-main font-semibold">
-                                                {formatISTDate(viewRecord.referenceId.orderDate || viewRecord.referenceId.createdAt)}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Delivery Due</span>
-                                            <span className="font-mono text-text-main font-semibold">
-                                                {formatISTDate(viewRecord.referenceId.deliveryDue)}
-                                            </span>
-                                        </div>
-                                    </div>
-
-                                    {Array.isArray(viewRecord.referenceId.items) && viewRecord.referenceId.items.length > 0 && (
-                                        <div className="bg-app-bg rounded-xl border border-border overflow-hidden">
-                                            <div className="px-3 py-2 bg-card-bg border-b border-border text-[10px] font-bold uppercase tracking-wider text-text-muted">
-                                                Ordered Items ({viewRecord.referenceId.items.length})
-                                            </div>
-                                            <table className="w-full text-left text-xs">
-                                                <thead>
-                                                    <tr className="border-b border-border text-[10px] uppercase text-text-muted font-bold">
-                                                        <th className="py-1.5 px-3">Item</th>
-                                                        <th className="py-1.5 px-3">Qty</th>
-                                                        <th className="py-1.5 px-3">Rate (₹)</th>
-                                                        <th className="py-1.5 px-3 text-right">Amount (₹)</th>
-                                                    </tr>
-                                                </thead>
-                                                <tbody className="divide-y divide-border">
-                                                    {viewRecord.referenceId.items.map((it, idx) => (
-                                                        <tr key={idx} className="hover:bg-card-bg/40">
-                                                            <td className="py-1.5 px-3 font-semibold text-text-main">
-                                                                {it.finishedGood?.name || it.finishedGood?.code || 'Finished Good'}
-                                                            </td>
-                                                            <td className="py-1.5 px-3 font-mono">
-                                                                {Number(it.quantity || 0).toLocaleString('en-IN')} {it.unit || 'Pcs'}
-                                                            </td>
-                                                            <td className="py-1.5 px-3 font-mono">
-                                                                ₹{Number(it.ratePerUnit || 0).toLocaleString('en-IN')}
-                                                            </td>
-                                                            <td className="py-1.5 px-3 font-mono text-right font-bold">
-                                                                ₹{Number((it.quantity || 0) * (it.ratePerUnit || 0)).toLocaleString('en-IN')}
-                                                            </td>
-                                                        </tr>
-                                                    ))}
-                                                </tbody>
-                                            </table>
-                                        </div>
-                                    )}
-
-                                    {viewRecord.referenceId.notes && (
-                                        <div className="bg-app-bg p-3 rounded-xl border border-border">
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block mb-1">Notes</span>
-                                            <p className="text-xs text-text-main whitespace-pre-wrap font-sans">
-                                                {viewRecord.referenceId.notes}
-                                            </p>
-                                        </div>
-                                    )}
-                                </div>
-                            )}
-
-                            {/* Work Order Reference Details */}
-                            {viewRecord.type === 'WO' && viewRecord.referenceId && (
-                                <div className="space-y-3">
-                                    <div className="text-[11px] font-extrabold uppercase tracking-widest text-text-muted border-b border-border pb-1">
-                                        Work Order Details
-                                    </div>
-
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-app-bg p-3.5 rounded-xl border border-border">
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Work Order #</span>
-                                            <span className="font-mono font-extrabold text-primary text-sm">
-                                                {viewRecord.referenceId.workOrderNumber || viewRecord.referenceNo}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Customer</span>
-                                            <span className="font-extrabold text-text-main text-sm">
-                                                {viewRecord.referenceId.customer?.companyName || viewRecord.referenceId.customer?.name || 'Customer'}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Finished Good</span>
-                                            <span className="font-bold text-text-main">
-                                                {viewRecord.referenceId.finishedGood?.name || viewRecord.referenceId.finishedGood?.code || 'Finished Good'}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Linked Sales Order</span>
-                                            <span className="font-mono font-semibold text-text-main">
-                                                {viewRecord.referenceId.salesOrder?.soNumber || viewRecord.referenceId.salesOrderNumber || 'Unlinked'}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Target Quantity</span>
-                                            <span className="font-mono font-extrabold text-text-main">
-                                                {Number(viewRecord.referenceId.targetPcs ?? viewRecord.referenceId.targetQuantity ?? 0).toLocaleString('en-IN')} Bags
-                                                {Number(viewRecord.referenceId.targetKg || 0) > 0 && (
-                                                    <span className="text-text-muted font-normal ml-1">
-                                                        ({Number(viewRecord.referenceId.targetKg).toLocaleString('en-IN', { maximumFractionDigits: 2 })} Kg)
-                                                    </span>
-                                                )}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Priority / Due Date</span>
-                                            <span className="font-semibold text-text-main">
-                                                {viewRecord.referenceId.priority || 'MEDIUM'}
-                                                {(viewRecord.referenceId.jobOrderDetails?.expectedDeliveryDate || viewRecord.referenceId.salesOrder?.deliveryDue) && (
-                                                    <span className="font-mono text-text-muted ml-2">
-                                                        • Due {formatISTDate(viewRecord.referenceId.jobOrderDetails?.expectedDeliveryDate || viewRecord.referenceId.salesOrder?.deliveryDue)}
-                                                    </span>
-                                                )}
-                                            </span>
-                                        </div>
-                                    </div>
-
-                                    {(viewRecord.referenceId.description || viewRecord.referenceId.remarks) && (
-                                        <div className="bg-app-bg p-3 rounded-xl border border-border">
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block mb-1">Work Order Description & Remarks</span>
-                                            <p className="text-xs text-text-main whitespace-pre-wrap font-sans">
-                                                {viewRecord.referenceId.description || viewRecord.referenceId.remarks}
-                                            </p>
-                                        </div>
-                                    )}
-                                </div>
-                            )}
-
-                            {/* Continuation WO Reference Details */}
-                            {viewRecord.type === 'CONTINUATION_WO' && viewRecord.referenceId && (
-                                <div className="space-y-3">
-                                    <div className="text-[11px] font-extrabold uppercase tracking-widest text-text-muted border-b border-border pb-1">
-                                        Continuation Work Order Request Details
-                                    </div>
-
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-app-bg p-3.5 rounded-xl border border-border">
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Original Work Order</span>
-                                            <span className="font-mono font-extrabold text-primary text-sm">
-                                                {viewRecord.referenceId.workOrderNumber || viewRecord.referenceNo}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Customer</span>
-                                            <span className="font-extrabold text-text-main">
-                                                {viewRecord.referenceId.customer?.companyName || viewRecord.referenceId.customer?.name || 'Assigned Customer'}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Finished Good</span>
-                                            <span className="font-bold text-text-main">
-                                                {viewRecord.referenceId.finishedGood?.name || viewRecord.referenceId.finishedGood?.code || 'Finished Good'}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Pending Balance to Produce</span>
-                                            <span className="font-mono font-extrabold text-rose-600 text-sm">
-                                                {Number(viewRecord.referenceId.balanceQuantity || 0).toLocaleString('en-IN')} {viewRecord.referenceId.unit || 'Bags'}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Completed vs Original Target</span>
-                                            <span className="font-mono text-text-main font-semibold">
-                                                {Number(viewRecord.referenceId.completedQuantity || 0).toLocaleString('en-IN')} / {Number(viewRecord.referenceId.targetQuantity || 0).toLocaleString('en-IN')} {viewRecord.referenceId.unit || 'Bags'}
-                                            </span>
-                                        </div>
-
-                                        <div>
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block">Assigned Machine</span>
-                                            <span className="text-text-main font-semibold">
-                                                {viewRecord.referenceId.assignedMachine?.name || viewRecord.referenceId.assignedMachine?.code || 'None'}
-                                            </span>
-                                        </div>
-                                    </div>
-
-                                    {(viewRecord.referenceId.description || viewRecord.referenceId.remarks) && (
-                                        <div className="bg-app-bg p-3 rounded-xl border border-border">
-                                            <span className="text-[10px] uppercase font-bold text-text-muted block mb-1">Work Order Description & Remarks</span>
-                                            <p className="text-xs text-text-main whitespace-pre-wrap font-sans">
-                                                {viewRecord.referenceId.description || viewRecord.referenceId.remarks}
-                                            </p>
-                                        </div>
-                                    )}
-                                </div>
-                            )}
-                        </div>
-
-                        {/* Modal Action Bar */}
-                        <div className="p-4 border-t border-border bg-app-bg flex items-center justify-between shrink-0">
-                            <button
-                                type="button"
-                                onClick={() => setViewRecord(null)}
-                                className="px-4 py-2 border border-border rounded-lg text-xs font-semibold text-text-muted hover:text-text-main cursor-pointer"
-                            >
-                                Close
-                            </button>
-
-                            {viewRecord.status === 'Pending' && (viewRecord.type === 'WO' ? isAdmin : canDecide) && (
-                                <div className="flex items-center gap-2">
-                                    <button
-                                        type="button"
-                                        onClick={() => openRejectModal(viewRecord)}
-                                        disabled={isActionLoading}
-                                        className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-extrabold rounded-lg text-xs flex items-center gap-1.5 transition-all shadow-md cursor-pointer disabled:opacity-50"
-                                    >
-                                        <X size={14} />
-                                        <span>Reject Request</span>
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => handleApprove(viewRecord)}
-                                        disabled={isActionLoading}
-                                        className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-lg text-xs flex items-center gap-1.5 transition-all shadow-md cursor-pointer disabled:opacity-50"
-                                    >
-                                        <Check size={14} />
-                                        <span>Approve Request</span>
-                                    </button>
-                                </div>
-                            )}
-                        </div>
-                    </div>
-                </div>
-            )}
+            {/* ─── Modal 2: Shared Approval Item Detail Modal ───────────────── */}
+            <ApprovalItemModal
+                record={viewRecord}
+                onClose={() => setViewRecord(null)}
+                onDecisionSuccess={() => fetchApprovals(pagination.page)}
+                canDecide={canDecide}
+                isAdmin={isAdmin}
+            />
         </div>
     );
 }

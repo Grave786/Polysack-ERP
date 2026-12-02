@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { ShoppingCart, Plus, FileText, CreditCard, Eye, Pencil, Receipt, CheckCircle2, DollarSign, AlertCircle, Users, Wallet, Check, X } from 'lucide-react';
+import { ShoppingCart, Plus, FileText, CreditCard, Receipt, CheckCircle2, DollarSign, AlertCircle, Users, Wallet, Check, X } from 'lucide-react';
 import TabbedResourcePage from '../components/shared/TabbedResourcePage';
 import CreateSalesOrderModal from '../components/sales/CreateSalesOrderModal';
 import GenerateInvoiceModal from '../components/sales/GenerateInvoiceModal';
@@ -79,19 +79,43 @@ export default function SalesPage() {
     const [isCreateSoOpen, setIsCreateSoOpen] = useState(false);
     const [editingSoData, setEditingSoData] = useState(null);
     const [viewingSoData, setViewingSoData] = useState(null);
+    const [returnToSoView, setReturnToSoView] = useState(null);
     const [productionFilter, setProductionFilter] = useState('ALL');
 
-    const handleViewSo = async (row) => {
-        setViewingSoData(row);
-        if (!row?._id) return;
+    const handleViewSo = async (rowOrId) => {
+        const id = typeof rowOrId === 'string' ? rowOrId : rowOrId?._id;
+        if (typeof rowOrId === 'object' && rowOrId) {
+            setViewingSoData(rowOrId);
+        }
+        if (!id) return;
         try {
-            const res = await axiosInstance.get(`/sales-orders/${row._id}`);
+            const res = await axiosInstance.get(`/sales-orders/${id}`);
             if (res.data?.success && res.data?.data) {
                 setViewingSoData(res.data.data);
             }
         } catch {
             // Keep existing row data if detail fetch fails
         }
+    };
+
+    const handleEditSoFromView = async (so) => {
+        if (!so || so.status === 'CANCELLED') return;
+        setViewingSoData(null);
+        setReturnToSoView(so);
+        let freshSo = so;
+        if (so._id) {
+            try {
+                const res = await axiosInstance.get(`/sales-orders/${so._id}`);
+                if (res.data?.success && res.data?.data) {
+                    freshSo = res.data.data;
+                    setReturnToSoView(freshSo);
+                }
+            } catch {
+                // Fallback to so
+            }
+        }
+        setEditingSoData(freshSo);
+        setIsCreateSoOpen(true);
     };
 
     const [isGenerateInvoiceOpen, setIsGenerateInvoiceOpen] = useState(false);
@@ -410,29 +434,6 @@ export default function SalesPage() {
             header: 'ACTIONS',
             render: (row) => (
                 <div className="flex items-center gap-1.5 justify-end">
-                    <button
-                        type="button"
-                        onClick={() => handleViewSo(row)}
-                        className="px-2 py-1 bg-app-bg hover:bg-card-bg border border-border text-text-muted hover:text-text-main rounded text-[11px] font-semibold transition-colors cursor-pointer"
-                        title="View Details"
-                    >
-                        <Eye size={13} />
-                    </button>
-
-                    {row.status !== 'CANCELLED' && (
-                        <button
-                            type="button"
-                            onClick={() => {
-                                setEditingSoData(row);
-                                setIsCreateSoOpen(true);
-                            }}
-                            className="px-2 py-1 bg-app-bg hover:bg-card-bg border border-border text-text-muted hover:text-primary rounded text-[11px] font-semibold transition-colors cursor-pointer"
-                            title="Edit Sales Order"
-                        >
-                            <Pencil size={13} />
-                        </button>
-                    )}
-
                     {row.soApprovalStatus === 'Pending Approval' && canApprove && (
                         <>
                             <button
@@ -666,16 +667,6 @@ export default function SalesPage() {
 
                 return (
                     <div className="flex items-center gap-1.5 justify-end">
-                        <button
-                            type="button"
-                            onClick={() => setViewingInvoiceData(row)}
-                            className="px-2.5 py-1 bg-app-bg hover:bg-card-bg border border-border text-text-muted hover:text-text-main rounded text-[11px] font-semibold transition-colors cursor-pointer flex items-center gap-1"
-                            title="View / Print Invoice"
-                        >
-                            <Eye size={13} />
-                            <span>View</span>
-                        </button>
-
                         {!isPaid && (
                             <button
                                 type="button"
@@ -804,16 +795,6 @@ export default function SalesPage() {
             />
         </>
                     )}
-                    <button
-                        type="button"
-                        onClick={() => {
-                            setActiveTabKey('invoices');
-                        }}
-                        className="p-1 text-text-muted hover:text-primary transition-colors cursor-pointer rounded"
-                        title="View Customer Invoices"
-                    >
-                        <Eye size={15} />
-                    </button>
                 </div>
             )
         }
@@ -825,14 +806,16 @@ export default function SalesPage() {
             label: 'Sales Orders',
             resourcePath: '/sales-orders',
             columns: salesOrderColumns,
-            availableStatuses: ['DRAFT', 'CONFIRMED', 'READY_FOR_DISPATCH', 'PARTIALLY_DISPATCHED', 'DISPATCHED', 'CANCELLED']
+            availableStatuses: ['DRAFT', 'CONFIRMED', 'READY_FOR_DISPATCH', 'PARTIALLY_DISPATCHED', 'DISPATCHED', 'CANCELLED'],
+            onView: handleViewSo
         },
         {
             key: 'invoices',
             label: 'Tax Invoices',
             resourcePath: '/invoices',
             columns: invoiceColumns,
-            availableStatuses: ['UNPAID', 'PARTIALLY_PAID', 'PAID', 'OVERDUE']
+            availableStatuses: ['UNPAID', 'PARTIALLY_PAID', 'PAID', 'OVERDUE'],
+            onView: (row) => setViewingInvoiceData(row)
         },
         {
             key: 'customer-outstanding',
@@ -841,7 +824,8 @@ export default function SalesPage() {
             columns: customerOutstandingColumns,
             availableStatuses: ['All Statuses', 'Outstanding', 'Overdue', 'Paid'],
             isEditable: false,
-            isDeletable: false
+            isDeletable: false,
+            onView: () => setActiveTabKey('invoices')
         }
     ];
 
@@ -982,8 +966,19 @@ export default function SalesPage() {
                 onClose={() => {
                     setIsCreateSoOpen(false);
                     setEditingSoData(null);
+                    if (returnToSoView) {
+                        setViewingSoData(returnToSoView);
+                        setReturnToSoView(null);
+                    }
                 }}
-                onSuccess={() => setRefreshKey((prev) => prev + 1)}
+                onSuccess={async () => {
+                    setRefreshKey((prev) => prev + 1);
+                    if (returnToSoView?._id) {
+                        const targetId = returnToSoView._id;
+                        setReturnToSoView(null);
+                        await handleViewSo(targetId);
+                    }
+                }}
             />
 
             {/* Modal 2: Generate Invoice from Sales Order */}
@@ -1006,10 +1001,7 @@ export default function SalesPage() {
                 isOpen={Boolean(viewingSoData)}
                 salesOrder={viewingSoData}
                 onClose={() => setViewingSoData(null)}
-                onEdit={(so) => {
-                    setEditingSoData(so);
-                    setIsCreateSoOpen(true);
-                }}
+                onEdit={viewingSoData?.status !== 'CANCELLED' ? handleEditSoFromView : null}
                 onQuickStatusChange={(so, target) => openStatusActionModal(so, target)}
                 onCancelOrder={(so) => openStatusActionModal(so, 'CANCELLED')}
                 onApproveSo={(so) => handleQuickApproveSo(so)}

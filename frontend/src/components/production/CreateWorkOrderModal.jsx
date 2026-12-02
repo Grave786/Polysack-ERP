@@ -7,6 +7,15 @@ import SearchableSelect from '../shared/SearchableSelect';
 import { getTodayLocalDateString, formatDate } from '../../utils/dateUtils';
 import { formatGsmDisplay } from '../../utils/gsmUtils';
 import { resolveBagWeightSpec } from '../../utils/bagWeightHelper';
+import {
+    formatGsmClean,
+    pluralColour,
+    normalizeInkColourName,
+    extractSideColourLists,
+    resolveFgPrintDefaults,
+    convertDimensionToInch,
+    buildWorkOrderDescription
+} from '../../utils/workOrderDescriptionHelper';
 import toast from 'react-hot-toast';
 import { useAuthStore } from '../../store/authStore';
 import { isTenantAdmin, checkIsSuperAdmin } from '../../utils/permissionUtils';
@@ -37,6 +46,17 @@ const STAGE_LABELS = {
     'BALING_PACKING': 'Stage 8: Baling & Packing'
 };
 
+const STAGE_SHORT_LABELS = {
+    'TAPE_EXTRUSION': 'Tape Extrusion',
+    'CIRCULAR_WEAVING': 'Circular Weaving',
+    'EXTRUSION_LAMINATION': 'Extrusion Lamination',
+    'FLEXO_PRINTING': 'Flexo Printing',
+    'CUTTING_SEWING': 'Cutting & Sewing',
+    'STITCHING': 'Stitching',
+    'HANDLE_ATTACHMENT': 'Handle Attachment',
+    'BALING_PACKING': 'Baling & Packing'
+};
+
 const ALL_STAGE_KEYS = [
     'TAPE_EXTRUSION',
     'CIRCULAR_WEAVING',
@@ -55,6 +75,9 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
     const [machines, setMachines] = useState([]);
     const [pendingSoLines, setPendingSoLines] = useState([]);
     const [activeStartingStage, setActiveStartingStage] = useState('FLEXO_PRINTING');
+    const [companyDefaultSkips, setCompanyDefaultSkips] = useState([]);
+    const [startStage, setStartStage] = useState('FLEXO_PRINTING');
+    const [skippedStages, setSkippedStages] = useState([]);
     const [isLoadingDropdowns, setIsLoadingDropdowns] = useState(false);
 
     // Sales Order Linking State
@@ -107,7 +130,39 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
     const [purchaseOrderFiles, setPurchaseOrderFiles] = useState([]);
     const [rolls, setRolls] = useState([createEmptyRoll(1)]);
     const [rawMaterials, setRawMaterials] = useState([]);
+    const [primaryMaterial, setPrimaryMaterial] = useState({
+        rawMaterial: '',
+        qtyPerBag: '',
+        source: 'BOM',
+        bomRawMaterial: '',
+        bomCode: '',
+        note: '',
+        isSubstituted: false
+    });
+    const [additionalMaterials, setAdditionalMaterials] = useState([]);
+    const [materialsEdited, setMaterialsEdited] = useState(false);
+    const [bomPrimaryHint, setBomPrimaryHint] = useState('');
     const [inks, setInks] = useState([]);
+    const [inkDetails, setInkDetails] = useState([]);
+    const [printInstructions, setPrintInstructions] = useState({
+        matter: '',
+        layoutSide: '',
+        layoutNote: '',
+        artworkRef: '',
+        artworkVersion: '',
+        frontShadeRef: '',
+        backShadeRef: '',
+        approvalStatus: 'Pending',
+        approvedBy: '',
+        approvalDate: ''
+    });
+    const [packingInstructions, setPackingInstructions] = useState({
+        piecesPerBundle: '',
+        bundlesPerBale: '',
+        labelMarkingText: '',
+        specialInstructions: ''
+    });
+    const [artworkFiles, setArtworkFiles] = useState([]);
 
     // Auto-generated Editable Description State
     const [description, setDescription] = useState('');
@@ -144,6 +199,20 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
         setTargetKg('');
         setAssignedMachine('');
         setAssignedOperators([]);
+        setStartStage(activeStartingStage || 'FLEXO_PRINTING');
+        setSkippedStages(companyDefaultSkips || []);
+        setPrimaryMaterial({
+            rawMaterial: '',
+            qtyPerBag: '',
+            source: 'BOM',
+            bomRawMaterial: '',
+            bomCode: '',
+            note: '',
+            isSubstituted: false
+        });
+        setAdditionalMaterials([]);
+        setMaterialsEdited(false);
+        setBomPrimaryHint('');
         setPriority('MEDIUM');
         setOrderDate(getTodayLocalDateString());
         setProductCategory('Print');
@@ -172,44 +241,103 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
         setPurchaseOrderFiles([]);
         setRolls([createEmptyRoll(1)]);
         setInks([]);
+        setInkDetails([]);
+        setPrintInstructions({
+            matter: '',
+            layoutSide: '',
+            layoutNote: '',
+            artworkRef: '',
+            artworkVersion: '',
+            frontShadeRef: '',
+            backShadeRef: '',
+            approvalStatus: 'Pending',
+            approvedBy: '',
+            approvalDate: ''
+        });
+        setPackingInstructions({
+            piecesPerBundle: '',
+            bundlesPerBale: '',
+            labelMarkingText: '',
+            specialInstructions: ''
+        });
+        setArtworkFiles([]);
         setDescription('');
         setIsDescriptionManuallyEdited(false);
     };
 
+    const applyFgDefaultsToForm = (fgObj) => {
+        if (!fgObj) return;
+        const sourceInks = (Array.isArray(fgObj.inkDetails) && fgObj.inkDetails.length > 0)
+            ? fgObj.inkDetails
+            : (Array.isArray(fgObj.inks) && fgObj.inks.length > 0 ? fgObj.inks : []);
+
+        if (sourceInks.length > 0) {
+            const prefilled = sourceInks
+                .map((item) => {
+                    const colName = normalizeInkColourName(item);
+                    if (!colName) return null;
+                    const side = (typeof item === 'object' && item !== null && ['FRONT', 'BACK', 'BOTH'].includes(String(item.side || '').toUpperCase()))
+                        ? String(item.side).toUpperCase()
+                        : 'BOTH';
+                    return { name: colName, side };
+                })
+                .filter(Boolean);
+            setInkDetails(prefilled);
+            setInks(prefilled.map((p) => p.name));
+        } else {
+            setInks([]);
+            setInkDetails([]);
+        }
+        const g = fgObj.fabricGSM ?? fgObj.gsm ?? fgObj.fabricGsm;
+        if (g !== undefined && g !== null && g !== '' && !isNaN(Number(g))) {
+            setFabricGrammage(String(Number(g)));
+        } else if (typeof fgObj.name === 'string') {
+            const match = fgObj.name.match(/(\d+(?:\.\d+)?)\s*(?:GSM|GMS)/i);
+            if (match) setFabricGrammage(match[1]);
+        }
+        const dimUnit = fgObj.dimensions?.unit || fgObj.dimensionUnit || 'cm';
+        if (fgObj.dimensions?.width) setFabricWidthInch(convertDimensionToInch(fgObj.dimensions.width, dimUnit));
+        if (fgObj.dimensions?.length) setFabricLengthInch(convertDimensionToInch(fgObj.dimensions.length, dimUnit));
+        if (fgObj.laminationType || fgObj.fabricLaminationType) {
+            setFabricLaminationType(fgObj.laminationType || fgObj.fabricLaminationType);
+        }
+        if (fgObj.materialQualityFabric) setMaterialQualityFabric(fgObj.materialQualityFabric);
+        if (fgObj.materialColour) setMaterialColour(fgObj.materialColour);
+
+        const printDef = resolveFgPrintDefaults(fgObj);
+        setProductCategory(printDef.category);
+        setPrintSides(printDef.printSides);
+        setFrontColours(printDef.frontColours);
+        setBackColours(printDef.backColours);
+    };
+
     // Auto-generate descriptive summary from key form variables
     const generateWorkOrderDescription = () => {
-        const parts = [];
-        const selectedFg = finishedGoods.find((fg) => fg._id === finishedGood);
-        if (selectedFg) {
-            parts.push(`${selectedFg.name || selectedFg.code}`);
-        }
-        if (productCategory) {
-            parts.push(`Category: ${productCategory}`);
-        }
-        const fabricSpecs = [];
-        if (materialQualityFabric) fabricSpecs.push(materialQualityFabric);
-        if (materialColour) fabricSpecs.push(materialColour);
-        if (fabricGrammage) fabricSpecs.push(`${fabricGrammage} GSM`);
-        if (fabricLaminationType) fabricSpecs.push(fabricLaminationType);
-        if (fabricWidthInch && fabricLengthInch) {
-            fabricSpecs.push(`${fabricWidthInch}" x ${fabricLengthInch}"`);
-        }
-        if (fabricSpecs.length > 0) {
-            parts.push(`Fabric: ${fabricSpecs.join(', ')}`);
-        }
-        if (productCategory === 'Plain') {
-            parts.push('Print: Plain / Unprinted');
-        } else if (printSides === 'BOTH') {
-            parts.push(`Print: Front & Back (F: ${frontColours || 1}-Col, B: ${backColours || 1}-Col${printingColour ? ` ${printingColour}` : ''})`);
-        } else if (printSides === 'FRONT_ONLY') {
-            parts.push(`Print: Front Only (${frontColours || 1}-Col${printingColour ? ` ${printingColour}` : ''})`);
-        } else if (printSides === 'BACK_ONLY') {
-            parts.push(`Print: Back Only (${backColours || 1}-Col${printingColour ? ` ${printingColour}` : ''})`);
-        }
-        if (targetQuantity) {
-            parts.push(`Target: ${Number(targetQuantity).toLocaleString('en-IN')} ${totalOrderQuantityUnit || 'Bags'}`);
-        }
-        return parts.join(' | ');
+        const selectedFg = finishedGoods.find((fg) => String(fg._id) === String(finishedGood))
+            || (workOrderToEdit?.finishedGood && typeof workOrderToEdit.finishedGood === 'object' && String(workOrderToEdit.finishedGood._id) === String(finishedGood)
+                ? workOrderToEdit.finishedGood
+                : null);
+        const dim = selectedFg?.dimensions;
+        const fgSize = dim?.width && dim?.length ? `${dim.width} x ${dim.length} ${dim.unit || 'cm'}` : '';
+        const fgGsm = selectedFg?.fabricGSM ?? selectedFg?.gsm ?? selectedFg?.fabricGsm ?? '';
+        return buildWorkOrderDescription({
+            fgName: selectedFg?.name || selectedFg?.code || '',
+            fgSize,
+            fgGsm,
+            materialQualityFabric,
+            fabricLaminationType,
+            materialColour,
+            fabricGrammage,
+            fabricWidthInch,
+            fabricLengthInch,
+            productCategory,
+            printSides,
+            frontColours,
+            backColours,
+            inkDetails,
+            targetBags: targetQuantity,
+            targetKg
+        });
     };
 
     // Listen to changes in key variables and auto-generate description if not manually edited
@@ -224,7 +352,7 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
         finishedGood, productCategory, materialColour, printingColour,
         materialQualityFabric, fabricGrammage, fabricLaminationType,
         fabricWidthInch, fabricLengthInch, printSides, frontColours, backColours,
-        targetQuantity, isDescriptionManuallyEdited, finishedGoods
+        inkDetails, targetQuantity, targetKg, isDescriptionManuallyEdited, finishedGoods
     ]);
 
     // Helper to apply a selected Sales Order Line to the WO form
@@ -245,30 +373,11 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
             setFinishedGood(fgId);
             const matchedFg = fgList.find((fg) => fg._id === fgId) || (typeof line.finishedGood === 'object' ? line.finishedGood : null);
             if (matchedFg) {
-                if (Array.isArray(matchedFg.inks) && matchedFg.inks.length > 0) {
-                    setInks([...matchedFg.inks]);
-                }
-                const g = matchedFg.fabricGSM ?? matchedFg.gsm ?? matchedFg.fabricGsm;
-                if (g !== undefined && g !== null && g !== '' && !isNaN(Number(g))) {
-                    setFabricGrammage(String(Number(g)));
-                } else if (typeof matchedFg.name === 'string') {
-                    const match = matchedFg.name.match(/(\d+(?:\.\d+)?)\s*(?:GSM|GMS)/i);
-                    if (match) setFabricGrammage(match[1]);
-                }
-                if (matchedFg.dimensions?.width) setFabricWidthInch(String(matchedFg.dimensions.width));
-                if (matchedFg.dimensions?.length) setFabricLengthInch(String(matchedFg.dimensions.length));
-                if (matchedFg.laminationType) setFabricLaminationType(matchedFg.laminationType);
-                if (matchedFg.printSpec?.printSides) {
-                    const ps = matchedFg.printSpec.printSides;
-                    setProductCategory(ps === 'NONE' ? 'Plain' : 'Print');
-                    setPrintSides(ps);
-                    if (matchedFg.printSpec.frontColours !== undefined) setFrontColours(matchedFg.printSpec.frontColours);
-                    if (matchedFg.printSpec.backColours !== undefined) setBackColours(matchedFg.printSpec.backColours);
-                }
+                applyFgDefaultsToForm(matchedFg);
             }
         }
         if (line.hasUnitConversion && line.remainingQuantity > 0) {
-            const remBags = Number(line.remainingQuantity);
+            const remBags = Math.max(1, Math.round(Number(line.remainingQuantity)));
             setTargetQuantity(String(remBags));
             const matchedFg = fgList.find((fg) => fg._id === fgId) || (typeof line.finishedGood === 'object' ? line.finishedGood : null);
             const spec = resolveBagWeightSpec(matchedFg);
@@ -323,8 +432,9 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
             setAllowOverPlanReason(workOrderToEdit.allowOverPlanReason || '');
             setCustomer(custId);
             setFinishedGood(fgId);
-            const initBags = workOrderToEdit.targetPcs ?? workOrderToEdit.targetQuantity;
-            setTargetQuantity(initBags !== undefined && initBags !== null ? String(initBags) : '');
+            const initBagsRaw = workOrderToEdit.targetPcs ?? workOrderToEdit.targetQuantity;
+            const initBags = initBagsRaw !== undefined && initBagsRaw !== null ? Math.round(Number(initBagsRaw)) : null;
+            setTargetQuantity(initBags !== null && !isNaN(initBags) ? String(initBags) : '');
             if (workOrderToEdit.targetKg !== undefined && workOrderToEdit.targetKg !== null && Number(workOrderToEdit.targetKg) > 0) {
                 setTargetKg(String(workOrderToEdit.targetKg));
             } else if (initBags && workOrderToEdit.finishedGood && typeof workOrderToEdit.finishedGood === 'object') {
@@ -333,12 +443,79 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
             } else {
                 setTargetKg('');
             }
+            const editStages = Array.isArray(workOrderToEdit.stages) ? workOrderToEdit.stages : [];
+            const firstNonSkippedEdit = editStages.find((s) => s.status !== 'SKIPPED');
+            const resolvedEditStart = workOrderToEdit.startStage || firstNonSkippedEdit?.stageName || 'FLEXO_PRINTING';
+            const editStartIdx = ALL_STAGE_KEYS.indexOf(resolvedEditStart);
+            const derivedEditSkips = Array.isArray(workOrderToEdit.skippedStages) && workOrderToEdit.skippedStages.length > 0
+                ? workOrderToEdit.skippedStages
+                : editStages
+                    .filter((s) => s.status === 'SKIPPED' && ALL_STAGE_KEYS.indexOf(s.stageName) > editStartIdx)
+                    .map((s) => s.stageName);
+            setStartStage(resolvedEditStart);
+            setSkippedStages(derivedEditSkips);
+            const editMats = Array.isArray(workOrderToEdit.materials) ? workOrderToEdit.materials : [];
+            const editPrimary = editMats.find((m) => m.role === 'PRIMARY_FABRIC') || editMats[0];
+            if (editPrimary) {
+                const pId = editPrimary.rawMaterial?._id || editPrimary.rawMaterial || '';
+                const bId = editPrimary.bomRawMaterial?._id || editPrimary.bomRawMaterial || '';
+                setPrimaryMaterial({
+                    rawMaterial: pId,
+                    qtyPerBag: editPrimary.qtyPerBag !== undefined ? String(editPrimary.qtyPerBag) : '',
+                    source: editPrimary.source || 'BOM',
+                    bomRawMaterial: bId || pId,
+                    bomCode: editPrimary.bomRawMaterial?.code || '',
+                    note: editPrimary.note || '',
+                    isSubstituted: Boolean(bId && pId && String(bId) !== String(pId))
+                });
+                setAdditionalMaterials(
+                    editMats
+                        .filter((m) => m !== editPrimary)
+                        .map((m) => ({
+                            rawMaterial: m.rawMaterial?._id || m.rawMaterial || '',
+                            qtyPerBag: m.qtyPerBag !== undefined ? String(m.qtyPerBag) : '',
+                            source: m.source || 'BOM',
+                            note: m.note || ''
+                        }))
+                );
+                setMaterialsEdited(true);
+            }
             setPriority(workOrderToEdit.priority || 'MEDIUM');
             setAssignedMachine(mchId);
             setAssignedOperators(ops);
             setDescription(workOrderToEdit.description || workOrderToEdit.remarks || '');
             setIsDescriptionManuallyEdited(true);
             setInks(Array.isArray(workOrderToEdit.inks) ? workOrderToEdit.inks : []);
+            setInkDetails(
+                Array.isArray(workOrderToEdit.inkDetails) && workOrderToEdit.inkDetails.length > 0
+                    ? workOrderToEdit.inkDetails
+                    : (Array.isArray(workOrderToEdit.inks) ? workOrderToEdit.inks.map((name) => ({ name, side: 'BOTH' })) : [])
+            );
+            if (workOrderToEdit.printInstructions) {
+                const pi = workOrderToEdit.printInstructions;
+                setPrintInstructions({
+                    matter: pi.matter || '',
+                    layoutSide: pi.layoutSide || '',
+                    layoutNote: pi.layoutNote || '',
+                    artworkRef: pi.artworkRef || '',
+                    artworkVersion: pi.artworkVersion || '',
+                    frontShadeRef: pi.frontShadeRef || '',
+                    backShadeRef: pi.backShadeRef || '',
+                    approvalStatus: pi.approvalStatus || 'Pending',
+                    approvedBy: pi.approvedBy || '',
+                    approvalDate: pi.approvalDate ? new Date(pi.approvalDate).toISOString().split('T')[0] : ''
+                });
+            }
+            if (workOrderToEdit.packingInstructions) {
+                const pk = workOrderToEdit.packingInstructions;
+                setPackingInstructions({
+                    piecesPerBundle: pk.piecesPerBundle != null ? String(pk.piecesPerBundle) : '',
+                    bundlesPerBale: pk.bundlesPerBale != null ? String(pk.bundlesPerBale) : '',
+                    labelMarkingText: pk.labelMarkingText || '',
+                    specialInstructions: pk.specialInstructions || ''
+                });
+            }
+            setArtworkFiles(Array.isArray(workOrderToEdit.artworkFiles) ? workOrderToEdit.artworkFiles : []);
 
             const jod = workOrderToEdit.jobOrderDetails || {};
             if (jod.orderDate) {
@@ -464,8 +641,16 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                     setEmployees(empRes.data.data);
                 }
 
-                if (profileRes?.data?.success && profileRes.data?.data?.productionSettings?.activeStartingStage) {
-                    setActiveStartingStage(profileRes.data.data.productionSettings.activeStartingStage);
+                if (profileRes?.data?.success && profileRes.data?.data?.productionSettings) {
+                    const ps = profileRes.data.data.productionSettings;
+                    const compStart = ps.activeStartingStage || 'FLEXO_PRINTING';
+                    const compSkips = Array.isArray(ps.defaultSkippedStages) ? ps.defaultSkippedStages : [];
+                    setActiveStartingStage(compStart);
+                    setCompanyDefaultSkips(compSkips);
+                    if (!workOrderToEdit) {
+                        setStartStage(compStart);
+                        setSkippedStages(compSkips);
+                    }
                 }
 
                 if (attrRes?.data?.success && attrRes.data?.data) {
@@ -485,6 +670,74 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
 
         fetchDropdowns();
     }, [isOpen]);
+
+    // Auto-fill Primary Fabric & Additional Materials from FG BOM on first selection or FG change
+    useEffect(() => {
+        if (!isOpen || !finishedGood) return;
+        // Skip auto-fill if editing an existing WO that already has materials loaded
+        if (workOrderToEdit && Array.isArray(workOrderToEdit.materials) && workOrderToEdit.materials.length > 0 && String(workOrderToEdit.finishedGood?._id || workOrderToEdit.finishedGood) === String(finishedGood)) {
+            return;
+        }
+        let cancelled = false;
+        axiosInstance.get(`/boms?finishedGood=${finishedGood}`).then((res) => {
+            if (cancelled) return;
+            const boms = res.data?.data || [];
+            const activeBom = boms.find((b) => b.isDefault && b.isActive !== false) || boms.find((b) => b.isActive !== false) || boms[0];
+            if (!activeBom || !Array.isArray(activeBom.items) || activeBom.items.length === 0) return;
+
+            if (materialsEdited && primaryMaterial.rawMaterial) {
+                const confirmed = window.confirm('Finished Good changed. Replace current Raw Materials with the new BOM?');
+                if (!confirmed) return;
+            }
+
+            const isInkItem = (it) => {
+                const rm = typeof it.rawMaterial === 'object' ? it.rawMaterial : rawMaterials.find((r) => r._id === it.rawMaterial);
+                const catName = typeof rm?.category === 'object' ? rm.category?.name : (rm?.category || '');
+                return /ink/i.test(`${catName} ${rm?.name || ''} ${rm?.materialDescription || ''}`);
+            };
+            const isFabricRollItem = (it) => {
+                const rm = typeof it.rawMaterial === 'object' ? it.rawMaterial : rawMaterials.find((r) => r._id === it.rawMaterial);
+                const catName = typeof rm?.category === 'object' ? rm.category?.name : (rm?.category || '');
+                return /fabric|roll|cloth|woven/i.test(`${catName} ${rm?.name || ''} ${rm?.materialDescription || ''}`);
+            };
+
+            const nonInkItems = activeBom.items.filter((it) => !isInkItem(it));
+            const candidateList = nonInkItems.length > 0 ? nonInkItems : activeBom.items;
+            const fabricItem = candidateList.find(isFabricRollItem) || candidateList[0];
+            const usedFallbackHint = !candidateList.find(isFabricRollItem);
+
+            if (fabricItem) {
+                const rmObj = typeof fabricItem.rawMaterial === 'object' ? fabricItem.rawMaterial : rawMaterials.find((r) => r._id === fabricItem.rawMaterial);
+                const rmId = rmObj?._id || fabricItem.rawMaterial || '';
+                setPrimaryMaterial({
+                    rawMaterial: rmId,
+                    qtyPerBag: fabricItem.quantityPerUnit !== undefined ? String(fabricItem.quantityPerUnit) : '',
+                    source: 'BOM',
+                    bomRawMaterial: rmId,
+                    bomCode: rmObj?.code || '',
+                    note: '',
+                    isSubstituted: false
+                });
+                setBomPrimaryHint(usedFallbackHint ? 'No fabric roll category identified on BOM — using first BOM item as primary.' : '');
+            }
+
+            const additional = candidateList
+                .filter((it) => it !== fabricItem)
+                .map((it) => {
+                    const rmObj = typeof it.rawMaterial === 'object' ? it.rawMaterial : rawMaterials.find((r) => r._id === it.rawMaterial);
+                    return {
+                        rawMaterial: rmObj?._id || it.rawMaterial || '',
+                        qtyPerBag: it.quantityPerUnit !== undefined ? String(it.quantityPerUnit) : '',
+                        source: 'BOM',
+                        note: ''
+                    };
+                });
+            setAdditionalMaterials(additional);
+            setMaterialsEdited(false);
+        }).catch(() => {});
+
+        return () => { cancelled = true; };
+    }, [isOpen, finishedGood]);
 
     if (!isOpen) return null;
 
@@ -570,11 +823,12 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
     const activeBagSpec = resolveBagWeightSpec(activeFgObj);
 
     const handleTargetBagsChange = (val) => {
-        setTargetQuantity(val);
-        const n = Number(val);
-        if (val !== '' && !isNaN(n) && n > 0 && activeBagSpec?.weightKg) {
+        const cleaned = val === '' ? '' : val.replace(/[^\d]/g, '');
+        setTargetQuantity(cleaned);
+        const n = Number(cleaned);
+        if (cleaned !== '' && !isNaN(n) && n > 0 && activeBagSpec?.weightKg) {
             setTargetKg(String(Number((n * activeBagSpec.weightKg).toFixed(2))));
-        } else if (val === '') {
+        } else if (cleaned === '') {
             setTargetKg('');
         }
     };
@@ -583,7 +837,7 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
         setTargetKg(val);
         const n = Number(val);
         if (val !== '' && !isNaN(n) && n > 0 && activeBagSpec?.weightKg) {
-            setTargetQuantity(String(Math.floor(n / activeBagSpec.weightKg)));
+            setTargetQuantity(String(Math.max(1, Math.round(n / activeBagSpec.weightKg))));
         } else if (val === '') {
             setTargetQuantity('');
         }
@@ -594,13 +848,13 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
         selectedSoLine &&
         String(workOrderToEdit.salesOrder?._id || workOrderToEdit.salesOrder || '') === String(selectedSoLine.salesOrderId) &&
         (!workOrderToEdit.salesOrderLineId || String(workOrderToEdit.salesOrderLineId) === String(selectedSoLine.lineId))
-    ) ? Number(workOrderToEdit.targetPcs ?? workOrderToEdit.targetQuantity ?? 0) : 0;
+    ) ? Math.round(Number(workOrderToEdit.targetPcs ?? workOrderToEdit.targetQuantity ?? 0)) : 0;
 
     const effectivePlannedBags = selectedSoLine
-        ? Math.max(0, Number((Number(selectedSoLine.plannedQuantity || 0) - ownWoBagsInEdit).toFixed(3)))
+        ? Math.max(0, Math.round(Number(selectedSoLine.plannedQuantity || 0) - ownWoBagsInEdit))
         : 0;
     const effectiveRemainingBags = selectedSoLine
-        ? Math.max(0, Number((Number(selectedSoLine.convertedOrderedBags || 0) - effectivePlannedBags).toFixed(3)))
+        ? Math.max(0, Math.round(Number(selectedSoLine.convertedOrderedBags || 0) - effectivePlannedBags))
         : 0;
     const effectiveRemainingKg = selectedSoLine
         ? (activeBagSpec?.weightKg
@@ -649,15 +903,55 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
     const missingFields = [];
     if (!customer) missingFields.push('Customer / Client');
     if (!finishedGood) missingFields.push('Finished Bag Specification');
-    if (!targetQuantity || Number(targetQuantity) < 1) missingFields.push('Target Production Quantity (must be ≥ 1)');
+    if (!targetQuantity || Number(targetQuantity) < 1 || !Number.isInteger(Number(targetQuantity))) {
+        missingFields.push('Target Production Quantity (whole number ≥ 1)');
+    }
     const validRollsCount = (rolls || []).filter(r => (r.rollNumber || r.rollNo || r.rollId || r._id)).length;
     if (validRollsCount === 0) missingFields.push('At least one Roll Issue / Specification');
     const isFormValid = missingFields.length === 0;
 
-    const startingIndex = ALL_STAGE_KEYS.indexOf(activeStartingStage);
+    const startingIndex = ALL_STAGE_KEYS.indexOf(startStage);
     const resolvedStartingIndex = startingIndex === -1 ? 3 : startingIndex;
-    const activeCount = ALL_STAGE_KEYS.length - resolvedStartingIndex;
-    const skippedCount = resolvedStartingIndex;
+    const effectiveSkippedSet = new Set(
+        ALL_STAGE_KEYS.filter((k, idx) => idx < resolvedStartingIndex || (idx > resolvedStartingIndex && idx < ALL_STAGE_KEYS.length - 1 && skippedStages.includes(k)))
+    );
+    const activeCount = ALL_STAGE_KEYS.length - effectiveSkippedSet.size;
+    const skippedCount = effectiveSkippedSet.size;
+    const hasLoggedProduction = Boolean(
+        workOrderToEdit && (
+            workOrderToEdit.hasLoggedProduction ||
+            Number(workOrderToEdit.completedQuantity || 0) > 0 ||
+            (Array.isArray(workOrderToEdit.stages) && workOrderToEdit.stages.some((s) => Number(s.completedQuantity || s.goodOutputQty || 0) > 0))
+        )
+    );
+    const isRoutingLocked = Boolean(workOrderToEdit && (!isAdmin || hasLoggedProduction));
+    const isFlexoSkipped = effectiveSkippedSet.has('FLEXO_PRINTING');
+    const mappedMachines = machines.filter((m) => Array.isArray(m.productionStages) && m.productionStages.includes(startStage));
+    const unmappedMachines = machines.filter((m) => !Array.isArray(m.productionStages) || m.productionStages.length === 0);
+
+    const handleStartStageChange = (newStartStage) => {
+        setStartStage(newStartStage);
+        const newIdx = ALL_STAGE_KEYS.indexOf(newStartStage);
+        setSkippedStages((prev) => prev.filter((k) => ALL_STAGE_KEYS.indexOf(k) > newIdx && k !== 'BALING_PACKING'));
+        if (assignedMachine) {
+            const curM = machines.find((m) => m._id === assignedMachine);
+            if (curM && Array.isArray(curM.productionStages) && curM.productionStages.length > 0 && !curM.productionStages.includes(newStartStage)) {
+                setAssignedMachine('');
+                setAssignedOperators([]);
+            }
+        }
+    };
+
+    const handleToggleSkipStage = (stageKey) => {
+        if (isRoutingLocked) return;
+        const idx = ALL_STAGE_KEYS.indexOf(stageKey);
+        if (idx <= resolvedStartingIndex || stageKey === 'BALING_PACKING') return;
+        setSkippedStages((prev) => (
+            prev.includes(stageKey)
+                ? prev.filter((k) => k !== stageKey)
+                : [...prev, stageKey]
+        ));
+    };
 
     // Handle Customer Selection with Contact Details Auto-Fill
     const handleCustomerChange = (selectedCustId) => {
@@ -947,11 +1241,49 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                 priority: priority || 'MEDIUM',
                 assignedMachine: assignedMachine || null,
                 assignedOperators: assignedOperators || [],
+                startStage,
+                skippedStages: ALL_STAGE_KEYS.filter((k, idx) => idx > resolvedStartingIndex && idx < ALL_STAGE_KEYS.length - 1 && skippedStages.includes(k)),
+                materials: [
+                    ...(primaryMaterial.rawMaterial ? [{
+                        rawMaterial: primaryMaterial.rawMaterial,
+                        role: 'PRIMARY_FABRIC',
+                        qtyPerBag: Number(primaryMaterial.qtyPerBag || 0),
+                        source: primaryMaterial.isSubstituted ? 'MANUAL' : (primaryMaterial.source || 'BOM'),
+                        bomRawMaterial: primaryMaterial.bomRawMaterial || null,
+                        note: primaryMaterial.note || ''
+                    }] : []),
+                    ...additionalMaterials
+                        .filter((m) => m.rawMaterial)
+                        .map((m) => ({
+                            rawMaterial: m.rawMaterial,
+                            role: 'ADDITIONAL',
+                            qtyPerBag: Number(m.qtyPerBag || 0),
+                            source: m.source || 'MANUAL',
+                            bomRawMaterial: null,
+                            note: m.note || ''
+                        }))
+                ],
                 description: description || '',
                 remarks: description || '',
-                inks: (inks || [])
+                inks: (inkDetails.length > 0
+                    ? inkDetails.map((i) => i.name)
+                    : (inks || []))
                     .filter((i) => i && String(i).trim() !== '')
                     .map((i) => String(i).trim()),
+                inkDetails: (inkDetails || [])
+                    .filter((i) => i && i.name && String(i.name).trim() !== '')
+                    .map((i) => ({ name: String(i.name).trim(), side: i.side || 'BOTH' })),
+                printInstructions: {
+                    ...printInstructions,
+                    approvalDate: printInstructions.approvalDate || null
+                },
+                packingInstructions: {
+                    piecesPerBundle: packingInstructions.piecesPerBundle !== '' ? Number(packingInstructions.piecesPerBundle) : null,
+                    bundlesPerBale: packingInstructions.bundlesPerBale !== '' ? Number(packingInstructions.bundlesPerBale) : null,
+                    labelMarkingText: packingInstructions.labelMarkingText || '',
+                    specialInstructions: packingInstructions.specialInstructions || ''
+                },
+                artworkFiles,
                 jobOrderDetails: {
                     assignedOperators: assignedOperators || [],
                     orderDate: orderDate || getTodayLocalDateString(),
@@ -1173,8 +1505,8 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                                     <div>
                                         <span className="text-[10px] text-text-muted uppercase block">FG Stock</span>
                                         <span className="font-bold text-emerald-700">
-                                            {Number(selectedSoLine.fgCurrentStock || 0).toLocaleString('en-IN')} Bags
-                                            {selectedSoLine.shortfall > 0 ? ` (Short: ${Number(selectedSoLine.shortfall).toLocaleString('en-IN')})` : ''}
+                                            {Math.round(Number(selectedSoLine.fgCurrentStock || 0)).toLocaleString('en-IN')} Bags
+                                            {Math.round(Number(selectedSoLine.shortfall || 0)) > 0 ? ` (Short: ${Math.round(Number(selectedSoLine.shortfall || 0)).toLocaleString('en-IN')})` : ''}
                                         </span>
                                     </div>
                                 </div>
@@ -1234,16 +1566,7 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                                 setFinishedGood(val);
                                 const selectedFg = finishedGoods.find((fg) => fg._id === val);
                                 if (selectedFg) {
-                                    if (Array.isArray(selectedFg.inks) && selectedFg.inks.length > 0) {
-                                        setInks([...selectedFg.inks]);
-                                    }
-                                    const g = selectedFg.fabricGSM ?? selectedFg.gsm ?? selectedFg.fabricGsm;
-                                    if (g !== undefined && g !== null && g !== '' && !isNaN(Number(g))) {
-                                        setFabricGrammage(String(Number(g)));
-                                    } else if (typeof selectedFg.name === 'string') {
-                                        const match = selectedFg.name.match(/(\d+(?:\.\d+)?)\s*(?:GSM|GMS)/i);
-                                        if (match) setFabricGrammage(match[1]);
-                                    }
+                                    applyFgDefaultsToForm(selectedFg);
                                 }
                             }}
                             disabled={isLoadingDropdowns || Boolean(selectedSalesOrderId)}
@@ -1268,6 +1591,215 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                                 };
                             })}
                         />
+                    </div>
+
+                    {/* RAW MATERIAL (PRIMARY FABRIC) & ADDITIONAL MATERIALS */}
+                    <div className="p-3 bg-app-bg/70 border border-border rounded-lg space-y-3">
+                        {(() => {
+                            const targetBagsNum = Math.max(0, Number(targetQuantity || 0));
+                            const selectedPrimaryRm = rawMaterials.find((r) => String(r._id) === String(primaryMaterial.rawMaterial));
+                            const primaryQtyPerBag = Number(primaryMaterial.qtyPerBag || 0);
+                            const primaryRequired = Number((primaryQtyPerBag * targetBagsNum).toFixed(3));
+                            const primaryStock = Number(selectedPrimaryRm?.currentStock || 0);
+                            const primaryShort = Math.max(0, Number((primaryRequired - primaryStock).toFixed(3)));
+                            const primaryUom = typeof selectedPrimaryRm?.uom === 'object'
+                                ? (selectedPrimaryRm.uom?.symbol || selectedPrimaryRm.uom?.name || 'Kg')
+                                : (selectedPrimaryRm?.uom || 'Kg');
+
+                            const rmOptions = rawMaterials.map((rm) => {
+                                const u = typeof rm.uom === 'object' ? (rm.uom?.symbol || rm.uom?.name || 'Kg') : (rm.uom || 'Kg');
+                                const stk = Number(rm.currentStock || 0);
+                                return {
+                                    value: rm._id,
+                                    code: rm.code || 'RM',
+                                    label: rm.name,
+                                    subLabel: `Stock: ${stk.toLocaleString('en-IN')} ${u}`,
+                                    badge: `${stk.toLocaleString('en-IN')} ${u}`,
+                                    badgeTone: stk > 0 ? 'emerald' : 'rose',
+                                    searchText: `${rm.code || ''} ${rm.name || ''} ${rm.materialDescription || ''}`
+                                };
+                            });
+
+                            return (
+                                <>
+                                    <div>
+                                        <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1.5">
+                                            <label className="text-xs font-bold uppercase tracking-wider text-text-main">
+                                                RAW MATERIAL (PRIMARY FABRIC) *
+                                            </label>
+                                            {primaryMaterial.rawMaterial && (
+                                                primaryMaterial.isSubstituted ? (
+                                                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                                                        Substituted{primaryMaterial.bomCode ? ` (BOM: ${primaryMaterial.bomCode})` : ''}
+                                                    </span>
+                                                ) : primaryMaterial.source === 'BOM' ? (
+                                                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                                        From BOM
+                                                    </span>
+                                                ) : null
+                                            )}
+                                        </div>
+
+                                        <SearchableSelect
+                                            value={primaryMaterial.rawMaterial}
+                                            onChange={(val) => {
+                                                if (val === primaryMaterial.rawMaterial) return;
+                                                const hasPickedRolls = (rolls || []).some((r) => Boolean(r.rollId || r.rollNumber || r.rollNo));
+                                                if (primaryMaterial.rawMaterial && hasPickedRolls) {
+                                                    const ok = window.confirm('Changing the primary raw material will clear selected rolls of the previous material. Continue?');
+                                                    if (!ok) return;
+                                                    setRolls([createEmptyRoll(1)]);
+                                                }
+                                                setPrimaryMaterial((prev) => ({
+                                                    ...prev,
+                                                    rawMaterial: val,
+                                                    isSubstituted: Boolean(prev.bomRawMaterial && val && String(val) !== String(prev.bomRawMaterial)),
+                                                    source: prev.bomRawMaterial && val && String(val) === String(prev.bomRawMaterial) ? 'BOM' : 'MANUAL'
+                                                }));
+                                                setMaterialsEdited(true);
+                                            }}
+                                            disabled={isLoadingDropdowns}
+                                            loading={isLoadingDropdowns}
+                                            placeholder="-- Select Primary Fabric Raw Material --"
+                                            searchPlaceholder="Search raw material by code or name..."
+                                            emptyMessage="No active raw materials found"
+                                            options={rmOptions}
+                                        />
+
+                                        {bomPrimaryHint && (
+                                            <p className="text-[10px] text-text-muted mt-1">{bomPrimaryHint}</p>
+                                        )}
+
+                                        {primaryMaterial.rawMaterial && (
+                                            <div className="mt-2 grid grid-cols-1 sm:grid-cols-3 gap-2 items-center text-[11px] font-mono bg-card-bg border border-border rounded p-2">
+                                                <div className="flex items-center gap-1.5">
+                                                    <span className="text-text-muted text-[10px]">Qty/Bag:</span>
+                                                    <input
+                                                        type="number"
+                                                        step="any"
+                                                        min="0"
+                                                        value={primaryMaterial.qtyPerBag}
+                                                        onChange={(e) => {
+                                                            setPrimaryMaterial((prev) => ({ ...prev, qtyPerBag: e.target.value }));
+                                                            setMaterialsEdited(true);
+                                                        }}
+                                                        className="w-20 border border-border rounded px-1.5 py-0.5 bg-app-bg text-xs font-bold text-text-main"
+                                                    />
+                                                    <span className="text-[10px] text-text-muted">{primaryUom}</span>
+                                                </div>
+                                                <div>
+                                                    Required: <strong className="text-text-main">{primaryRequired.toLocaleString('en-IN')} {primaryUom}</strong>
+                                                </div>
+                                                <div>
+                                                    Stock: <strong className={primaryShort > 0 ? 'text-amber-700' : 'text-emerald-700'}>{primaryStock.toLocaleString('en-IN')} {primaryUom}</strong>
+                                                    {primaryShort > 0 && (
+                                                        <span className="ml-1.5 text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-1 py-0.2 rounded">
+                                                            Short by {primaryShort.toLocaleString('en-IN')} {primaryUom}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        {primaryMaterial.isSubstituted && (
+                                            <input
+                                                type="text"
+                                                placeholder="Optional substitution reason (e.g. alternate width/brand in stock)"
+                                                value={primaryMaterial.note}
+                                                onChange={(e) => setPrimaryMaterial((prev) => ({ ...prev, note: e.target.value }))}
+                                                className="mt-2 w-full border border-amber-300 rounded px-2.5 py-1.5 bg-white text-xs text-text-main focus:outline-none focus:border-primary"
+                                            />
+                                        )}
+                                    </div>
+
+                                    {/* ADDITIONAL MATERIALS */}
+                                    <div className="pt-2 border-t border-border/70 space-y-2">
+                                        <div className="flex items-center justify-between">
+                                            <span className="text-[11px] font-bold uppercase tracking-wider text-text-main">
+                                                ADDITIONAL MATERIALS
+                                            </span>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setAdditionalMaterials((prev) => [...prev, { rawMaterial: '', qtyPerBag: '', source: 'MANUAL', note: '' }]);
+                                                    setMaterialsEdited(true);
+                                                }}
+                                                className="flex items-center gap-1 px-2.5 py-1 bg-primary/10 hover:bg-primary/20 text-primary border border-primary/30 rounded text-[11px] font-bold cursor-pointer"
+                                            >
+                                                <Plus size={12} />
+                                                <span>+ Add Material</span>
+                                            </button>
+                                        </div>
+
+                                        {additionalMaterials.map((row, rIdx) => {
+                                            const rmObj = rawMaterials.find((r) => String(r._id) === String(row.rawMaterial));
+                                            const rUom = typeof rmObj?.uom === 'object' ? (rmObj.uom?.symbol || rmObj.uom?.name || 'Kg') : (rmObj?.uom || 'Kg');
+                                            const rReq = Number(((Number(row.qtyPerBag || 0)) * targetBagsNum).toFixed(3));
+                                            const rStk = Number(rmObj?.currentStock || 0);
+                                            const rShort = Math.max(0, Number((rReq - rStk).toFixed(3)));
+                                            return (
+                                                <div key={rIdx} className="p-2 bg-card-bg border border-border rounded-md space-y-1.5">
+                                                    <div className="flex items-center gap-2">
+                                                        <div className="flex-1 min-w-0">
+                                                            <SearchableSelect
+                                                                value={row.rawMaterial}
+                                                                onChange={(val) => {
+                                                                    setAdditionalMaterials((prev) => prev.map((it, i) => (i === rIdx ? { ...it, rawMaterial: val } : it)));
+                                                                    setMaterialsEdited(true);
+                                                                }}
+                                                                placeholder="-- Select Additional Material --"
+                                                                searchPlaceholder="Search raw material..."
+                                                                options={rmOptions}
+                                                            />
+                                                        </div>
+                                                        {row.source === 'BOM' && (
+                                                            <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200 shrink-0">
+                                                                From BOM
+                                                            </span>
+                                                        )}
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setAdditionalMaterials((prev) => prev.filter((_, i) => i !== rIdx));
+                                                                setMaterialsEdited(true);
+                                                            }}
+                                                            className="p-1.5 text-text-muted hover:text-danger rounded cursor-pointer"
+                                                            title="Remove material"
+                                                        >
+                                                            <Trash2 size={13} />
+                                                        </button>
+                                                    </div>
+                                                    <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono">
+                                                        <label className="flex items-center gap-1">
+                                                            <span className="text-text-muted text-[10px]">Qty/Bag:</span>
+                                                            <input
+                                                                type="number"
+                                                                step="any"
+                                                                min="0"
+                                                                value={row.qtyPerBag}
+                                                                onChange={(e) => {
+                                                                    setAdditionalMaterials((prev) => prev.map((it, i) => (i === rIdx ? { ...it, qtyPerBag: e.target.value } : it)));
+                                                                    setMaterialsEdited(true);
+                                                                }}
+                                                                className="w-20 border border-border rounded px-1.5 py-0.5 bg-app-bg text-xs font-bold text-text-main"
+                                                            />
+                                                            <span className="text-[10px] text-text-muted">{rUom}</span>
+                                                        </label>
+                                                        <span>Req: <strong>{rReq.toLocaleString('en-IN')} {rUom}</strong></span>
+                                                        <span>Stock: <strong className={rShort > 0 ? 'text-amber-700' : 'text-emerald-700'}>{rStk.toLocaleString('en-IN')} {rUom}</strong></span>
+                                                        {rShort > 0 && (
+                                                            <span className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-1 py-0.2 rounded">
+                                                                Short by {rShort.toLocaleString('en-IN')} {rUom}
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </>
+                            );
+                        })()}
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-start">
@@ -1374,8 +1906,11 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
-                            <label className="block text-xs font-bold uppercase tracking-wider text-text-main mb-1.5">
-                                Machine Line Allocation
+                            <label className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-text-main mb-1.5">
+                                <span>Machine Line Allocation</span>
+                                <span className="text-[10px] font-semibold normal-case text-text-muted">
+                                    For {STAGE_SHORT_LABELS[startStage] || startStage}
+                                </span>
                             </label>
                             <select
                                 value={assignedMachine}
@@ -1384,11 +1919,24 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                                 className="w-full border border-border rounded-md p-2.5 bg-card-bg text-xs text-text-main focus:outline-none focus:border-primary cursor-pointer disabled:opacity-50 font-sans"
                             >
                                 <option value="">-- Optional Machine --</option>
-                                {machines.map((m) => (
-                                    <option key={m._id} value={m._id}>
-                                        {m.code || 'MCH'} - {m.name}
-                                    </option>
-                                ))}
+                                {mappedMachines.length > 0 && (
+                                    <optgroup label={`Mapped to ${STAGE_SHORT_LABELS[startStage] || startStage}`}>
+                                        {mappedMachines.map((m) => (
+                                            <option key={m._id} value={m._id}>
+                                                {m.code || 'MCH'} - {m.name}
+                                            </option>
+                                        ))}
+                                    </optgroup>
+                                )}
+                                {unmappedMachines.length > 0 && (
+                                    <optgroup label="Unmapped machines (assign stage in Master Data)">
+                                        {unmappedMachines.map((m) => (
+                                            <option key={m._id} value={m._id}>
+                                                {m.code || 'MCH'} - {m.name}
+                                            </option>
+                                        ))}
+                                    </optgroup>
+                                )}
                             </select>
                         </div>
 
@@ -1430,30 +1978,134 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                         </div>
                     </div>
 
-                    {/* Read-Only Routing Sequence Banner governed solely by Company Settings */}
-                    <div className="bg-app-bg border border-border/80 rounded-xl p-3.5 space-y-2 font-sans">
-                        <div className="flex items-center justify-between">
+                    {/* Interactive Production Routing Stepper for this Work Order */}
+                    <div className="bg-app-bg border border-border/80 rounded-xl p-3.5 space-y-3 font-sans">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-[11px] font-bold uppercase tracking-wider text-text-main flex items-center gap-1.5">
                                 <Layers size={14} className="text-primary" />
-                                <span>Facility Production Routing</span>
+                                <span>Production Routing for this Work Order</span>
                             </span>
                             <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-primary/10 text-primary border border-primary/20">
                                 {activeCount} Stages Active
                             </span>
                         </div>
-                        <p className="text-[11px] text-text-muted leading-relaxed">
-                            Work Order will automatically start at{' '}
-                            <strong className="text-text-main font-bold">
-                                {STAGE_LABELS[activeStartingStage] || activeStartingStage}
-                            </strong>
-                            {skippedCount > 0
-                                ? ` (Stages 1–${skippedCount} skipped per Company Settings)`
-                                : ' (Full 8-stage sequence active)'}.
-                        </p>
-                        <div className="flex items-center gap-1 text-[10px] text-text-muted pt-0.5">
-                            <Info size={12} className="shrink-0 text-text-muted/70" />
-                            <span>Configured in Company Settings &middot; Governs all tenant Work Orders</span>
+
+                        {workOrderToEdit && hasLoggedProduction && (
+                            <div className="flex items-center gap-1.5 p-2 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-semibold">
+                                <Lock size={13} className="shrink-0 text-amber-600" />
+                                <span>Routing locked — production has already been logged on this Work Order.</span>
+                            </div>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                            <div>
+                                <label className="block text-[10.5px] font-bold uppercase tracking-wider text-text-main mb-1">
+                                    Start production from
+                                </label>
+                                <select
+                                    value={startStage}
+                                    onChange={(e) => handleStartStageChange(e.target.value)}
+                                    disabled={isRoutingLocked}
+                                    className="w-full border border-border rounded-md p-2 bg-card-bg text-xs font-bold text-text-main focus:outline-none focus:border-primary cursor-pointer disabled:opacity-60"
+                                >
+                                    {ALL_STAGE_KEYS.map((key) => (
+                                        <option key={key} value={key}>
+                                            {STAGE_LABELS[key]}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            {productCategory === 'Plain' && !isFlexoSkipped && !isRoutingLocked && (
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        if (startStage === 'FLEXO_PRINTING') {
+                                            handleStartStageChange('CUTTING_SEWING');
+                                        } else {
+                                            handleToggleSkipStage('FLEXO_PRINTING');
+                                        }
+                                    }}
+                                    className="px-2.5 py-2 rounded-md bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 text-[11px] font-bold text-left cursor-pointer transition-colors"
+                                >
+                                    Plain product: skip Flexo Printing?
+                                </button>
+                            )}
                         </div>
+
+                        {productCategory === 'Print' && isFlexoSkipped && (
+                            <div className="flex items-start gap-1.5 p-2 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-semibold">
+                                <AlertTriangle size={14} className="shrink-0 mt-0.5 text-amber-600" />
+                                <span>Printing stage skipped for a Print product (use only for pre-printed fabric)</span>
+                            </div>
+                        )}
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                            {ALL_STAGE_KEYS.map((key, idx) => {
+                                const isBeforeStart = idx < resolvedStartingIndex;
+                                const isStart = idx === resolvedStartingIndex;
+                                const isLastStage = key === 'BALING_PACKING';
+                                const isSkipped = effectiveSkippedSet.has(key);
+                                const canToggleSkip = !isRoutingLocked && !isBeforeStart && !isStart && !isLastStage;
+
+                                return (
+                                    <div
+                                        key={key}
+                                        className={`p-2 rounded-lg border text-[10.5px] space-y-1 transition-colors ${
+                                            isSkipped
+                                                ? 'bg-slate-100/70 dark:bg-slate-800/40 border-border/60 text-text-muted opacity-75'
+                                                : isStart
+                                                    ? 'bg-primary/10 border-primary text-text-main'
+                                                    : 'bg-card-bg border-border text-text-main'
+                                        }`}
+                                    >
+                                        <div className="flex items-center justify-between gap-1">
+                                            <span className="font-mono font-bold text-[10px]">S{idx + 1}</span>
+                                            <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold uppercase ${
+                                                isSkipped
+                                                    ? 'bg-slate-200 text-slate-600'
+                                                    : isStart
+                                                        ? 'bg-primary text-sidebar-bg'
+                                                        : 'bg-emerald-100 text-emerald-800'
+                                            }`}>
+                                                {isSkipped ? 'Skipped' : (isStart ? 'Start' : 'Planned')}
+                                            </span>
+                                        </div>
+                                        <div className="font-semibold truncate" title={STAGE_SHORT_LABELS[key]}>
+                                            {STAGE_SHORT_LABELS[key]}
+                                        </div>
+                                        {canToggleSkip ? (
+                                            <label className="flex items-center gap-1 text-[9.5px] text-text-muted cursor-pointer pt-0.5">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={isSkipped}
+                                                    onChange={() => handleToggleSkipStage(key)}
+                                                    className="accent-primary"
+                                                />
+                                                <span>Skip</span>
+                                            </label>
+                                        ) : (
+                                            <span className="block text-[9px] text-text-muted pt-0.5">
+                                                {isBeforeStart ? `Before start` : (isStart ? 'Start stage' : 'Required')}
+                                            </span>
+                                        )}
+                                    </div>
+                                );
+                            })}
+                        </div>
+
+                        <p className="text-[11px] text-text-muted leading-relaxed">
+                            Work Order will start at{' '}
+                            <strong className="text-text-main font-bold">
+                                {STAGE_LABELS[startStage] || startStage}
+                            </strong>.{' '}
+                            Skipped:{' '}
+                            <span className="font-medium text-text-main">
+                                {skippedCount > 0
+                                    ? ALL_STAGE_KEYS.filter((k) => effectiveSkippedSet.has(k)).map((k) => STAGE_SHORT_LABELS[k]).join(', ')
+                                    : 'None'}
+                            </span>.
+                        </p>
                     </div>
 
                     {/* ========================================================================= */}
@@ -1657,28 +2309,60 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                                 <h4 className="text-[11px] font-bold uppercase tracking-wide text-primary flex items-center gap-1.5">
                                     <span>INKS REQUIRED (OPTIONAL)</span>
                                 </h4>
-                                <span className="text-[10px] text-text-muted font-medium">Ink variants</span>
+                                <span className="text-[10px] text-text-muted font-medium">Ink variants &amp; print side</span>
                             </div>
 
+                            {(() => {
+                                const frontInksCount = (inkDetails || []).filter((i) => i.name?.trim() && (i.side === 'FRONT' || i.side === 'BOTH')).length;
+                                const backInksCount = (inkDetails || []).filter((i) => i.name?.trim() && (i.side === 'BACK' || i.side === 'BOTH')).length;
+                                const reqFront = productCategory === 'Plain' || printSides === 'BACK_ONLY' ? 0 : Number(frontColours || 0);
+                                const reqBack = productCategory === 'Plain' || printSides === 'FRONT_ONLY' ? 0 : Number(backColours || 0);
+                                const hasMismatch = productCategory !== 'Plain' && (inkDetails || []).some((i) => i.name?.trim()) && (frontInksCount !== reqFront || backInksCount !== reqBack);
+                                return hasMismatch ? (
+                                    <div className="flex items-center gap-1.5 p-2 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[10.5px] font-semibold">
+                                        <AlertTriangle size={13} className="shrink-0 text-amber-600" />
+                                        <span>
+                                            Ink side count (Front: {frontInksCount}, Back: {backInksCount}) differs from configured colours (Front: {reqFront}, Back: {reqBack}).
+                                        </span>
+                                    </div>
+                                ) : null;
+                            })()}
+
                             <div className="space-y-2">
-                                {(inks || []).map((inkItem, index) => (
+                                {(inkDetails || []).map((inkItem, index) => (
                                     <div key={index} className="flex items-center gap-2">
                                         <input
                                             type="text"
-                                            placeholder="e.g., Red Ink"
-                                            value={inkItem}
+                                            placeholder="Ink name or variant"
+                                            value={inkItem.name || ''}
                                             onChange={(e) => {
-                                                const updatedInks = [...(inks || [])];
-                                                updatedInks[index] = e.target.value;
-                                                setInks(updatedInks);
+                                                const updated = [...inkDetails];
+                                                updated[index] = { ...updated[index], name: e.target.value };
+                                                setInkDetails(updated);
+                                                setInks(updated.map((u) => u.name));
                                             }}
                                             className="h-10 flex-1 border border-border rounded-md px-2.5 bg-card-bg text-xs text-text-main focus:outline-none focus:border-primary font-sans"
                                         />
+                                        <select
+                                            value={inkItem.side ?? ''}
+                                            onChange={(e) => {
+                                                const updated = [...inkDetails];
+                                                updated[index] = { ...updated[index], side: e.target.value };
+                                                setInkDetails(updated);
+                                            }}
+                                            className="h-10 border border-border rounded-md px-2 bg-card-bg text-xs font-semibold text-text-main focus:outline-none focus:border-primary cursor-pointer"
+                                        >
+                                            <option value="">-- Side --</option>
+                                            <option value="FRONT">Front</option>
+                                            <option value="BACK">Back</option>
+                                            <option value="BOTH">Both</option>
+                                        </select>
                                         <button
                                             type="button"
                                             onClick={() => {
-                                                const updatedInks = (inks || []).filter((_, i) => i !== index);
-                                                setInks(updatedInks);
+                                                const updated = inkDetails.filter((_, i) => i !== index);
+                                                setInkDetails(updated);
+                                                setInks(updated.map((u) => u.name));
                                             }}
                                             className="h-10 px-3 flex items-center justify-center text-rose-500 hover:text-rose-700 hover:bg-rose-50 border border-border rounded-md transition-colors cursor-pointer"
                                             title="Delete Ink"
@@ -1690,12 +2374,22 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
 
                                 <button
                                     type="button"
-                                    onClick={() => setInks([...(inks || []), ''])}
+                                    onClick={() => {
+                                        const next = [...(inkDetails || []), { name: '', side: 'BOTH' }];
+                                        setInkDetails(next);
+                                        setInks(next.map((u) => u.name));
+                                    }}
                                     className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-primary hover:text-primary-hover border border-dashed border-primary/40 hover:border-primary rounded-md transition-colors cursor-pointer bg-primary/5"
                                 >
                                     <Plus size={14} />
                                     <span>+ Add Ink Requirement</span>
                                 </button>
+
+                                {productCategory !== 'Plain' && !(inkDetails || []).some((i) => i?.name?.trim()) && (
+                                    <p className="text-[10.5px] text-text-muted italic">
+                                        Add the ink colours with Side to show their names in the description.
+                                    </p>
+                                )}
                             </div>
                         </div>
 
@@ -1917,11 +2611,90 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                             </div>
                         )}
 
-                        {/* Auto-generated & Editable Description / Notes */}
+                        {/* Organised Job Specification Summary (Read-Only) */}
+                        {(() => {
+                            const selectedCustObj = customers.find((c) => String(c._id) === String(customer));
+                            const fgObj = activeFgObj;
+                            const fgDim = fgObj?.dimensions?.width && fgObj?.dimensions?.length
+                                ? `${fgObj.dimensions.width}x${fgObj.dimensions.length}${fgObj.dimensions.unit || 'cm'}`
+                                : '';
+                            const fgGsm = fgObj?.fabricGSM ?? fgObj?.gsm ?? fgObj?.fabricGsm;
+                            const isPlainCat = productCategory === 'Plain';
+                            const sidesLbl = isPlainCat
+                                ? 'None'
+                                : (printSides === 'BOTH' ? 'Front and Back' : (printSides === 'FRONT_ONLY' ? 'Front only' : (printSides === 'BACK_ONLY' ? 'Back only' : 'None')));
+                            const { frontInks: fInks, backInks: bInks } = extractSideColourLists(inkDetails);
+
+                            return (
+                                <div className="p-3 bg-app-bg border border-border rounded-xl space-y-2.5">
+                                    <div className="text-[10.5px] font-bold uppercase tracking-wider text-text-main">
+                                        Job Specification Summary
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+                                        <div className="p-2.5 bg-card-bg border border-border rounded-lg space-y-1">
+                                            <div className="text-[10px] font-bold uppercase text-primary">Product</div>
+                                            <div><span className="text-text-muted">FG:</span> <strong>{fgObj ? `${fgObj.code ? `${fgObj.code} - ` : ''}${fgObj.name}` : '-'}</strong></div>
+                                            <div><span className="text-text-muted">Type / Shape:</span> <strong>{[typeof fgObj?.category === 'object' ? fgObj.category?.name : '', fgObj?.bagShape].filter(Boolean).join(' / ') || '-'}</strong></div>
+                                            <div><span className="text-text-muted">Size / GSM / Cap:</span> <strong>{[fgDim, fgGsm ? `${fgGsm} GSM` : '', fgObj?.capacity ? `${fgObj.capacity} Kg` : ''].filter(Boolean).join(' • ') || '-'}</strong></div>
+                                        </div>
+
+                                        <div className="p-2.5 bg-card-bg border border-border rounded-lg space-y-1">
+                                            <div className="text-[10px] font-bold uppercase text-primary">Fabric</div>
+                                            <div><span className="text-text-muted">Quality:</span> <strong>{materialQualityFabric || '-'}</strong></div>
+                                            <div><span className="text-text-muted">Lamination:</span> <strong>{fabricLaminationType || '-'}</strong></div>
+                                            <div><span className="text-text-muted">Colour:</span> <strong>{materialColour || '-'}</strong></div>
+                                            <div><span className="text-text-muted">GSM:</span> <strong>{formatGsmClean(fabricGrammage) || '-'}</strong></div>
+                                            <div><span className="text-text-muted">Fabric Size:</span> <strong>{(fabricWidthInch && fabricLengthInch) ? `${fabricWidthInch} x ${fabricLengthInch} inch` : '-'}</strong></div>
+                                        </div>
+
+                                        <div className="p-2.5 bg-card-bg border border-border rounded-lg space-y-1">
+                                            <div className="flex items-center justify-between gap-1">
+                                                <span className="text-[10px] font-bold uppercase text-primary">Printing</span>
+                                                {(() => {
+                                                    const fgDef = resolveFgPrintDefaults(fgObj);
+                                                    const fCnt = productCategory === 'Plain' || printSides === 'BACK_ONLY' ? 0 : Number(frontColours || 0);
+                                                    const bCnt = productCategory === 'Plain' || printSides === 'FRONT_ONLY' ? 0 : Number(backColours || 0);
+                                                    const differs = Boolean(
+                                                        fgObj && (
+                                                            productCategory !== fgDef.category ||
+                                                            (productCategory !== 'Plain' && (printSides !== fgDef.printSides || fCnt !== fgDef.frontColours || bCnt !== fgDef.backColours))
+                                                        )
+                                                    );
+                                                    return differs ? (
+                                                        <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                                                            Differs from FG
+                                                        </span>
+                                                    ) : null;
+                                                })()}
+                                            </div>
+                                            {isPlainCat ? (
+                                                <div className="font-semibold text-text-muted">Plain - no printing</div>
+                                            ) : (
+                                                <>
+                                                    <div><span className="text-text-muted">Category:</span> <strong>{productCategory}</strong></div>
+                                                    <div><span className="text-text-muted">Print Sides:</span> <strong>{sidesLbl} (Flexo)</strong></div>
+                                                    <div><span className="text-text-muted">Front:</span> <strong>{pluralColour(printSides === 'BACK_ONLY' ? 0 : frontColours)}{fInks.length > 0 ? ` - ${fInks.join(', ')}` : ''}</strong></div>
+                                                    <div><span className="text-text-muted">Back:</span> <strong>{pluralColour(printSides === 'FRONT_ONLY' ? 0 : backColours)}{bInks.length > 0 ? ` - ${bInks.join(', ')}` : ''}</strong></div>
+                                                </>
+                                            )}
+                                        </div>
+
+                                        <div className="p-2.5 bg-card-bg border border-border rounded-lg space-y-1">
+                                            <div className="text-[10px] font-bold uppercase text-primary">Order</div>
+                                            <div><span className="text-text-muted">Customer / SO:</span> <strong>{selectedCustObj?.companyName || selectedCustObj?.name || '-'} {selectedSoLine?.soNumber ? `(${selectedSoLine.soNumber})` : ''}</strong></div>
+                                            <div><span className="text-text-muted">Qty:</span> <strong>{targetQuantity ? `${Number(targetQuantity).toLocaleString('en-IN')} Bags` : '-'}{targetKg ? ` (${targetKg} Kg)` : ''}</strong></div>
+                                            <div><span className="text-text-muted">Priority / Due:</span> <strong>{priority}</strong> • {orderConfirmed && expectedDeliveryDate ? formatDate(expectedDeliveryDate) : 'Unconfirmed'}</div>
+                                        </div>
+                                    </div>
+                                </div>
+                            );
+                        })()}
+
+                        {/* Editable Free-Text Description / Notes */}
                         <div className="p-3 bg-app-bg border border-border rounded-xl space-y-1.5">
-                            <div className="flex items-center justify-between">
+                            <div className="flex items-center justify-between gap-2">
                                 <label className="block text-[10.5px] font-bold uppercase tracking-wider text-text-main">
-                                    Description / Notes (Auto-Generated & Editable)
+                                    Description / Notes (auto-generated, editable)
                                 </label>
                                 {isDescriptionManuallyEdited && (
                                     <button
@@ -1933,13 +2706,13 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                                         }}
                                         className="text-[10px] text-primary hover:underline font-bold cursor-pointer"
                                     >
-                                        Reset to Auto-Generated
+                                        Reset to auto
                                     </button>
                                 )}
                             </div>
                             <textarea
-                                rows={3}
-                                placeholder="Auto-generated descriptive notes based on selected specs..."
+                                rows={4}
+                                placeholder="Auto-generated description based on selected specs..."
                                 value={description}
                                 onChange={(e) => {
                                     setDescription(e.target.value);
@@ -1947,22 +2720,302 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                                 }}
                                 className="w-full border border-border rounded-md p-2 bg-card-bg text-xs text-text-main focus:outline-none focus:border-primary font-sans"
                             />
-                            <p className="text-[10px] text-text-muted">
-                                {isDescriptionManuallyEdited ? 'Customized manually.' : 'Auto-generating from product, fabric and print specifications.'}
-                            </p>
+                        </div>
+
+                        {/* Print & Artwork Instructions + Packing & Special Instructions */}
+                        <div className="p-3.5 bg-app-bg border border-border rounded-xl space-y-3">
+                            <div className="text-[11px] font-bold uppercase tracking-wider text-primary">
+                                Print, Artwork &amp; Packing Instructions (Optional)
+                            </div>
+
+                            {productCategory !== 'Plain' && (
+                                <div className="space-y-3 pb-3 border-b border-border/70">
+                                    {printInstructions.approvalStatus === 'Pending' && (
+                                        <div className="flex items-center gap-1.5 p-2 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[10.5px] font-semibold">
+                                            <AlertTriangle size={13} className="shrink-0 text-amber-600" />
+                                            <span>Artwork approval is still Pending for a Print product.</span>
+                                        </div>
+                                    )}
+
+                                    <div>
+                                        <label className="block text-[10.5px] font-bold uppercase tracking-wide text-text-main mb-1">
+                                            Matter / Text to be Printed on Bag
+                                        </label>
+                                        <textarea
+                                            rows={2}
+                                            placeholder="Enter exact text, brand wording, or batch marking to print..."
+                                            value={printInstructions.matter}
+                                            onChange={(e) => setPrintInstructions((p) => ({ ...p, matter: e.target.value }))}
+                                            className="w-full border border-border rounded-md p-2 bg-card-bg text-xs text-text-main focus:outline-none focus:border-primary"
+                                        />
+                                    </div>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                        <div>
+                                            <label className="block text-[10px] font-bold uppercase text-text-muted mb-1">
+                                                Print Position / Layout Side
+                                            </label>
+                                            <select
+                                                value={printInstructions.layoutSide}
+                                                onChange={(e) => setPrintInstructions((p) => ({ ...p, layoutSide: e.target.value }))}
+                                                className="w-full border border-border rounded-md p-2 bg-card-bg text-xs text-text-main"
+                                            >
+                                                <option value="">-- Select Position --</option>
+                                                <option value="FRONT">Front</option>
+                                                <option value="BACK">Back</option>
+                                                <option value="BOTH">Both</option>
+                                                <option value="GUSSET">Gusset</option>
+                                            </select>
+                                        </div>
+                                        <div>
+                                            <label className="block text-[10px] font-bold uppercase text-text-muted mb-1">
+                                                Layout Note
+                                            </label>
+                                            <input
+                                                type="text"
+                                                placeholder="Margins, centering, or orientation notes"
+                                                value={printInstructions.layoutNote}
+                                                onChange={(e) => setPrintInstructions((p) => ({ ...p, layoutNote: e.target.value }))}
+                                                className="w-full border border-border rounded-md p-2 bg-card-bg text-xs text-text-main"
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                        <div>
+                                            <label className="block text-[10px] font-bold uppercase text-text-muted mb-1">
+                                                Artwork / Design Ref No.
+                                            </label>
+                                            <input
+                                                type="text"
+                                                placeholder="Artwork reference number"
+                                                value={printInstructions.artworkRef}
+                                                onChange={(e) => setPrintInstructions((p) => ({ ...p, artworkRef: e.target.value }))}
+                                                className="w-full border border-border rounded-md p-2 bg-card-bg text-xs font-mono text-text-main"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-[10px] font-bold uppercase text-text-muted mb-1">
+                                                Version
+                                            </label>
+                                            <input
+                                                type="text"
+                                                placeholder="Version (e.g. v1, Rev A)"
+                                                value={printInstructions.artworkVersion}
+                                                onChange={(e) => setPrintInstructions((p) => ({ ...p, artworkVersion: e.target.value }))}
+                                                className="w-full border border-border rounded-md p-2 bg-card-bg text-xs font-mono text-text-main"
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                        <div>
+                                            <label className="block text-[10px] font-bold uppercase text-text-muted mb-1">
+                                                Front Shade / Colour Ref
+                                            </label>
+                                            <input
+                                                type="text"
+                                                placeholder="Pantone code or sample reference"
+                                                value={printInstructions.frontShadeRef}
+                                                onChange={(e) => setPrintInstructions((p) => ({ ...p, frontShadeRef: e.target.value }))}
+                                                className="w-full border border-border rounded-md p-2 bg-card-bg text-xs text-text-main"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-[10px] font-bold uppercase text-text-muted mb-1">
+                                                Back Shade / Colour Ref
+                                            </label>
+                                            <input
+                                                type="text"
+                                                placeholder="Pantone code or sample reference"
+                                                value={printInstructions.backShadeRef}
+                                                onChange={(e) => setPrintInstructions((p) => ({ ...p, backShadeRef: e.target.value }))}
+                                                className="w-full border border-border rounded-md p-2 bg-card-bg text-xs text-text-main"
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                                        <div>
+                                            <label className="block text-[10px] font-bold uppercase text-text-muted mb-1">
+                                                Artwork Approval
+                                            </label>
+                                            <select
+                                                value={printInstructions.approvalStatus}
+                                                onChange={(e) => setPrintInstructions((p) => ({ ...p, approvalStatus: e.target.value }))}
+                                                className="w-full border border-border rounded-md p-2 bg-card-bg text-xs font-semibold text-text-main"
+                                            >
+                                                <option value="Pending">Pending</option>
+                                                <option value="Approved by Customer">Approved by Customer</option>
+                                            </select>
+                                        </div>
+                                        <div>
+                                            <label className="block text-[10px] font-bold uppercase text-text-muted mb-1">
+                                                Approved By
+                                            </label>
+                                            <input
+                                                type="text"
+                                                placeholder="Customer / approver name"
+                                                value={printInstructions.approvedBy}
+                                                onChange={(e) => setPrintInstructions((p) => ({ ...p, approvedBy: e.target.value }))}
+                                                className="w-full border border-border rounded-md p-2 bg-card-bg text-xs text-text-main"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-[10px] font-bold uppercase text-text-muted mb-1">
+                                                Approval Date
+                                            </label>
+                                            <input
+                                                type="date"
+                                                value={printInstructions.approvalDate}
+                                                onChange={(e) => setPrintInstructions((p) => ({ ...p, approvalDate: e.target.value }))}
+                                                className="w-full border border-border rounded-md p-2 bg-card-bg text-xs font-mono text-text-main"
+                                            />
+                                        </div>
+                                    </div>
+
+                                    {/* Artwork Files Uploader */}
+                                    <div className="space-y-1.5">
+                                        <div className="flex items-center justify-between">
+                                            <label className="block text-[10px] font-bold uppercase text-text-muted">
+                                                Artwork Files (PDF, PNG, JPG, WEBP — max 5 files, 10MB each)
+                                            </label>
+                                            <span className="text-[10px] font-mono text-text-muted">{artworkFiles.length}/5</span>
+                                        </div>
+                                        <label className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-card-bg hover:bg-primary/10 border border-dashed border-border rounded-md text-[11px] font-semibold text-text-main cursor-pointer">
+                                            <UploadCloud size={14} className="text-primary" />
+                                            <span>Upload Artwork</span>
+                                            <input
+                                                type="file"
+                                                multiple
+                                                accept=".pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp"
+                                                className="hidden"
+                                                onChange={(e) => {
+                                                    const files = Array.from(e.target.files || []);
+                                                    if (artworkFiles.length + files.length > 5) {
+                                                        toast.error('Maximum 5 artwork files allowed.');
+                                                        return;
+                                                    }
+                                                    files.forEach((file) => {
+                                                        if (file.size > 10 * 1024 * 1024) {
+                                                            toast.error(`"${file.name}" exceeds 10MB.`);
+                                                            return;
+                                                        }
+                                                        const reader = new FileReader();
+                                                        reader.onload = () => {
+                                                            setArtworkFiles((prev) => prev.length >= 5 ? prev : [...prev, {
+                                                                name: file.name,
+                                                                size: file.size,
+                                                                fileType: file.type || 'application/octet-stream',
+                                                                data: reader.result
+                                                            }]);
+                                                        };
+                                                        reader.readAsDataURL(file);
+                                                    });
+                                                    e.target.value = '';
+                                                }}
+                                            />
+                                        </label>
+                                        {artworkFiles.length > 0 && (
+                                            <div className="flex flex-wrap gap-1.5 pt-1">
+                                                {artworkFiles.map((f, fIdx) => (
+                                                    <span key={fIdx} className="inline-flex items-center gap-1.5 px-2 py-0.5 bg-card-bg border border-border rounded text-[10.5px]">
+                                                        <Paperclip size={11} className="text-primary" />
+                                                        <span className="truncate max-w-[160px]">{f.name}</span>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setArtworkFiles((prev) => prev.filter((_, i) => i !== fIdx))}
+                                                            className="text-text-muted hover:text-danger cursor-pointer"
+                                                        >
+                                                            <X size={11} />
+                                                        </button>
+                                                    </span>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Packing & Special Instructions (always shown) */}
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                                <div>
+                                    <label className="block text-[10px] font-bold uppercase text-text-muted mb-1">
+                                        Pieces per Bundle
+                                    </label>
+                                    <input
+                                        type="number"
+                                        min="1"
+                                        step="1"
+                                        placeholder="Pieces per bundle"
+                                        value={packingInstructions.piecesPerBundle}
+                                        onChange={(e) => setPackingInstructions((p) => ({ ...p, piecesPerBundle: e.target.value }))}
+                                        className="w-full border border-border rounded-md p-2 bg-card-bg text-xs font-mono text-text-main"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-[10px] font-bold uppercase text-text-muted mb-1">
+                                        Bundles per Bale
+                                    </label>
+                                    <input
+                                        type="number"
+                                        min="1"
+                                        step="1"
+                                        placeholder="Bundles per bale"
+                                        value={packingInstructions.bundlesPerBale}
+                                        onChange={(e) => setPackingInstructions((p) => ({ ...p, bundlesPerBale: e.target.value }))}
+                                        className="w-full border border-border rounded-md p-2 bg-card-bg text-xs font-mono text-text-main"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-[10px] font-bold uppercase text-text-muted mb-1">
+                                        Label / Marking Text
+                                    </label>
+                                    <input
+                                        type="text"
+                                        placeholder="Bale label or shipping mark"
+                                        value={packingInstructions.labelMarkingText}
+                                        onChange={(e) => setPackingInstructions((p) => ({ ...p, labelMarkingText: e.target.value }))}
+                                        className="w-full border border-border rounded-md p-2 bg-card-bg text-xs text-text-main"
+                                    />
+                                </div>
+                            </div>
+
+                            <div>
+                                <label className="block text-[10px] font-bold uppercase text-text-muted mb-1">
+                                    Special Instructions
+                                </label>
+                                <textarea
+                                    rows={2}
+                                    placeholder="Any special handling, packing, or quality instructions..."
+                                    value={packingInstructions.specialInstructions}
+                                    onChange={(e) => setPackingInstructions((p) => ({ ...p, specialInstructions: e.target.value }))}
+                                    className="w-full border border-border rounded-md p-2 bg-card-bg text-xs text-text-main focus:outline-none focus:border-primary"
+                                />
+                            </div>
                         </div>
 
                         {/* Packing Slip & Roll Specifications (Mandatory Roll Selection & Specifications) */}
                         <div className="pt-2">
-                            <PackingSlipRollsSection
-                                rolls={rolls}
-                                onChange={setRolls}
-                                allowRollSelection={true}
-                                selectedFinishedGood={finishedGoods.find((fg) => String(fg._id) === String(finishedGood)) || null}
-                                title="Job Order Roll Specifications"
-                                subtitle="Select available inventory rolls with remaining meters stock or enter manual rolls."
-                                required={true}
-                            />
+                            {(() => {
+                                const selectedPrimaryRm = rawMaterials.find((rm) => String(rm._id) === String(primaryMaterial.rawMaterial));
+                                const primaryRmLabel = selectedPrimaryRm
+                                    ? `${selectedPrimaryRm.code ? `${selectedPrimaryRm.code} - ` : ''}${selectedPrimaryRm.name || ''}`
+                                    : '';
+                                return (
+                                    <PackingSlipRollsSection
+                                        rolls={rolls}
+                                        onChange={setRolls}
+                                        allowRollSelection={true}
+                                        selectedFinishedGood={finishedGoods.find((fg) => String(fg._id) === String(finishedGood)) || null}
+                                        rawMaterialId={primaryMaterial.rawMaterial || null}
+                                        rawMaterialLabel={primaryRmLabel}
+                                        title="Job Order Roll Specifications"
+                                        subtitle="Select available inventory rolls or enter manual rolls."
+                                        required={true}
+                                    />
+                                );
+                            })()}
                         </div>
 
                         {/* Purchase Order from Customer (Attachment) */}

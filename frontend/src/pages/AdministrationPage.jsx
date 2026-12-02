@@ -1149,6 +1149,67 @@ export default function AdministrationPage() {
                             <option value="BALING_PACKING">Stage 8: Baling & Packing</option>
                         </select>
                     </div>
+
+                    <div className="max-w-2xl space-y-1.5">
+                        <label className="block text-xs font-bold uppercase tracking-wider text-text-main">
+                            Default Skipped Stages (Optional)
+                        </label>
+                        <p className="text-[11px] text-text-muted">
+                            Stages selected here are skipped by default on new Work Orders (can be overridden per Work Order). Baling &amp; Packing cannot be skipped.
+                        </p>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
+                            {[
+                                { key: 'TAPE_EXTRUSION', label: '1. Tape Extrusion' },
+                                { key: 'CIRCULAR_WEAVING', label: '2. Circular Weaving' },
+                                { key: 'EXTRUSION_LAMINATION', label: '3. Extrusion Lamination' },
+                                { key: 'FLEXO_PRINTING', label: '4. Flexo Printing' },
+                                { key: 'CUTTING_SEWING', label: '5. Cutting & Sewing' },
+                                { key: 'STITCHING', label: '6. Stitching' },
+                                { key: 'HANDLE_ATTACHMENT', label: '7. Handle Attachment' }
+                            ].map((st) => {
+                                const startKey = formData.productionSettings?.activeStartingStage || 'FLEXO_PRINTING';
+                                const order = ['TAPE_EXTRUSION', 'CIRCULAR_WEAVING', 'EXTRUSION_LAMINATION', 'FLEXO_PRINTING', 'CUTTING_SEWING', 'STITCHING', 'HANDLE_ATTACHMENT', 'BALING_PACKING'];
+                                const startIdx = order.indexOf(startKey);
+                                const stIdx = order.indexOf(st.key);
+                                const isBeforeStart = stIdx < startIdx;
+                                const isStart = stIdx === startIdx;
+                                const defaultSkips = Array.isArray(formData.productionSettings?.defaultSkippedStages)
+                                    ? formData.productionSettings.defaultSkippedStages
+                                    : [];
+                                const isChecked = isBeforeStart || defaultSkips.includes(st.key);
+                                return (
+                                    <label
+                                        key={st.key}
+                                        className={`flex items-center gap-2 p-2 rounded-md border text-[11px] font-semibold ${
+                                            isBeforeStart || isStart
+                                                ? 'bg-app-bg/50 border-border/50 text-text-muted cursor-not-allowed'
+                                                : 'bg-app-bg border-border text-text-main cursor-pointer hover:border-primary/50'
+                                        }`}
+                                    >
+                                        <input
+                                            type="checkbox"
+                                            checked={isChecked}
+                                            disabled={isBeforeStart || isStart}
+                                            onChange={(e) => {
+                                                const next = e.target.checked
+                                                    ? [...new Set([...defaultSkips, st.key])]
+                                                    : defaultSkips.filter((k) => k !== st.key);
+                                                setFormData({
+                                                    ...formData,
+                                                    productionSettings: {
+                                                        ...formData.productionSettings,
+                                                        defaultSkippedStages: next
+                                                    }
+                                                });
+                                            }}
+                                            className="accent-primary"
+                                        />
+                                        <span className="truncate">{st.label}</span>
+                                    </label>
+                                );
+                            })}
+                        </div>
+                    </div>
                 </div>
 
                 {/* Approval Settings Header */}

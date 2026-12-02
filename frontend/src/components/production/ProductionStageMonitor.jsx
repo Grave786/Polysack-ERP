@@ -6,6 +6,8 @@ import { useAuthStore } from '../../store/authStore';
 import { isTenantAdmin } from '../../utils/permissionUtils';
 import OperatorWiseProductionTracker from './OperatorWiseProductionTracker';
 import WorkOrderOverallProductionSummary from './WorkOrderOverallProductionSummary';
+import RollReconciliationSection from './RollReconciliationSection';
+import WorkOrderMaterialTraceability from './WorkOrderMaterialTraceability';
 
 const STAGE_CONFIG = [
     { sequence: 1, key: 'TAPE_EXTRUSION', label: 'Tape Extrusion' },
@@ -26,6 +28,9 @@ export default function ProductionStageMonitor({ workOrderId, onSelectWorkOrder 
     const [allWorkOrders, setAllWorkOrders] = useState([]);
     const [isLoading, setIsLoading] = useState(true);
     const [stageForm, setStageForm] = useState({ rejectedQty: '', wastageKg: '', returnToStore: '' });
+    const [reconciliation, setReconciliation] = useState(null);
+    const [reconciliationOverride, setReconciliationOverride] = useState(false);
+    const [reconciliationOverrideReason, setReconciliationOverrideReason] = useState('');
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [showPartialAdvanceModal, setShowPartialAdvanceModal] = useState(false);
     const [isResumingBalance, setIsResumingBalance] = useState(false);
@@ -100,9 +105,17 @@ export default function ProductionStageMonitor({ workOrderId, onSelectWorkOrder 
         }
         try {
             setIsLoading(true);
-            const res = await axiosInstance.get(`/work-orders/${id}`);
+            const [res, recRes] = await Promise.all([
+                axiosInstance.get(`/work-orders/${id}`),
+                axiosInstance.get(`/work-orders/${id}/roll-reconciliation`).catch(() => null)
+            ]);
             if (res.data?.success) {
                 setWorkOrder(res.data.data);
+            }
+            if (recRes?.data?.success) {
+                setReconciliation(recRes.data.data);
+            } else {
+                setReconciliation(null);
             }
         } catch (err) {
             console.error('Error fetching work order detail:', err);
@@ -230,7 +243,9 @@ export default function ProductionStageMonitor({ workOrderId, onSelectWorkOrder 
             const payload = {
                 rejectedQty: numDefect,
                 wastageKg: stageForm.wastageKg ? Number(stageForm.wastageKg) : 0,
-                returnToStore: stageForm.returnToStore ? Number(stageForm.returnToStore) : 0
+                returnToStore: stageForm.returnToStore ? Number(stageForm.returnToStore) : 0,
+                reconciliationOverride: Boolean(reconciliationOverride),
+                reconciliationOverrideReason: reconciliationOverride ? reconciliationOverrideReason.trim() : ''
             };
             const res = await axiosInstance.patch(`/work-orders/${workOrder._id}/advance-stage`, payload);
 
@@ -240,8 +255,13 @@ export default function ProductionStageMonitor({ workOrderId, onSelectWorkOrder 
                 } else {
                     toast.success(`Stage '${activeStage.stageName.replace(/_/g, ' ')}' completed! Next stage activated.`);
                 }
+                if (res.data?.data?.unreconciledWarning) {
+                    toast(res.data.data.unreconciledWarning, { icon: '⚠️', duration: 6000 });
+                }
 
                 setStageForm({ rejectedQty: '', wastageKg: '', returnToStore: '' });
+                setReconciliationOverride(false);
+                setReconciliationOverrideReason('');
                 setShowPartialAdvanceModal(false);
 
                 // Refetch work order details
@@ -557,6 +577,70 @@ export default function ProductionStageMonitor({ workOrderId, onSelectWorkOrder 
                     </div>
                 </div>
             </div>
+
+            {/* Read-only Print / Packing Instructions for active Flexo Printing or Baling & Packing stage */}
+            {workOrder && activeStage?.stageName === 'FLEXO_PRINTING' && workOrder.printInstructions && (
+                workOrder.printInstructions.matter ||
+                workOrder.printInstructions.artworkRef ||
+                workOrder.printInstructions.frontShadeRef ||
+                workOrder.printInstructions.backShadeRef ||
+                workOrder.printInstructions.layoutNote
+            ) && (
+                <div className="bg-card-bg border border-border rounded-xl p-3.5 text-xs space-y-1.5">
+                    <div className="font-bold uppercase tracking-wider text-[11px] text-primary">
+                        Print &amp; Artwork Instructions (Flexo Printing)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                        {workOrder.printInstructions.artworkRef && (
+                            <div><span className="text-text-muted">Artwork Ref:</span> <strong className="font-mono">{workOrder.printInstructions.artworkRef}{workOrder.printInstructions.artworkVersion ? ` (${workOrder.printInstructions.artworkVersion})` : ''}</strong></div>
+                        )}
+                        {workOrder.printInstructions.approvalStatus && (
+                            <div><span className="text-text-muted">Approval:</span> <strong>{workOrder.printInstructions.approvalStatus}</strong></div>
+                        )}
+                        {workOrder.printInstructions.layoutSide && (
+                            <div><span className="text-text-muted">Position:</span> <strong>{workOrder.printInstructions.layoutSide}</strong> {workOrder.printInstructions.layoutNote ? `— ${workOrder.printInstructions.layoutNote}` : ''}</div>
+                        )}
+                        {(workOrder.printInstructions.frontShadeRef || workOrder.printInstructions.backShadeRef) && (
+                            <div><span className="text-text-muted">Shade Ref:</span> <strong>{[workOrder.printInstructions.frontShadeRef ? `F: ${workOrder.printInstructions.frontShadeRef}` : null, workOrder.printInstructions.backShadeRef ? `B: ${workOrder.printInstructions.backShadeRef}` : null].filter(Boolean).join(' | ')}</strong></div>
+                        )}
+                    </div>
+                    {workOrder.printInstructions.matter && (
+                        <div className="text-[11px] bg-app-bg border border-border rounded p-2 whitespace-pre-wrap">
+                            <span className="text-text-muted block text-[10px] uppercase font-bold mb-0.5">Matter / Text to Print:</span>
+                            {workOrder.printInstructions.matter}
+                        </div>
+                    )}
+                </div>
+            )}
+
+            {workOrder && activeStage?.stageName === 'BALING_PACKING' && workOrder.packingInstructions && (
+                workOrder.packingInstructions.piecesPerBundle ||
+                workOrder.packingInstructions.bundlesPerBale ||
+                workOrder.packingInstructions.labelMarkingText ||
+                workOrder.packingInstructions.specialInstructions
+            ) && (
+                <div className="bg-card-bg border border-border rounded-xl p-3.5 text-xs space-y-1.5">
+                    <div className="font-bold uppercase tracking-wider text-[11px] text-primary">
+                        Packing &amp; Special Instructions (Baling &amp; Packing)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] font-mono">
+                        {workOrder.packingInstructions.piecesPerBundle && (
+                            <div><span className="text-text-muted font-sans">Pcs/Bundle:</span> <strong>{workOrder.packingInstructions.piecesPerBundle}</strong></div>
+                        )}
+                        {workOrder.packingInstructions.bundlesPerBale && (
+                            <div><span className="text-text-muted font-sans">Bundles/Bale:</span> <strong>{workOrder.packingInstructions.bundlesPerBale}</strong></div>
+                        )}
+                        {workOrder.packingInstructions.labelMarkingText && (
+                            <div className="font-sans"><span className="text-text-muted">Marking:</span> <strong>{workOrder.packingInstructions.labelMarkingText}</strong></div>
+                        )}
+                    </div>
+                    {workOrder.packingInstructions.specialInstructions && (
+                        <div className="text-[11px] bg-app-bg border border-border rounded p-2 whitespace-pre-wrap">
+                            {workOrder.packingInstructions.specialInstructions}
+                        </div>
+                    )}
+                </div>
+            )}
 
             {/* Production Pipeline Sequence */}
             <div>
@@ -951,7 +1035,7 @@ export default function ProductionStageMonitor({ workOrderId, onSelectWorkOrder 
                             </div>
                         )}
 
-                        {/* Defect, Wastage & Return Inputs */}
+                        {/* Defect, Wastage & Return Inputs OR Roll-Wise Reconciliation */}
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                             <div>
                                 <label className="block text-[10px] font-bold text-sidebar-text mb-1 uppercase tracking-wider">
@@ -971,42 +1055,93 @@ export default function ProductionStageMonitor({ workOrderId, onSelectWorkOrder 
                                 </span>
                             </div>
 
-                            <div>
-                                <label className="block text-[10px] font-bold text-sidebar-text mb-1 uppercase tracking-wider">
-                                    Wastage / Scrap (Kg)
-                                </label>
-                                <input
-                                    type="number"
-                                    step="0.001"
-                                    min="0"
-                                    value={stageForm.wastageKg || ''}
-                                    onChange={(e) => setStageForm(p => ({ ...p, wastageKg: e.target.value }))}
-                                    placeholder="e.g. 2.5"
-                                    className="w-full border border-sidebar-hover rounded-md p-2 bg-card-bg text-text-main text-xs focus:outline-none focus:border-primary"
-                                />
-                                <span className="text-[10px] text-sidebar-text mt-1 block">
-                                    Lumps or unrecoverable scrap
-                                </span>
-                            </div>
+                            {!reconciliation?.hasRegisterRolls && (
+                                <>
+                                    <div>
+                                        <label className="block text-[10px] font-bold text-sidebar-text mb-1 uppercase tracking-wider">
+                                            Wastage / Scrap (Kg)
+                                        </label>
+                                        <input
+                                            type="number"
+                                            step="0.001"
+                                            min="0"
+                                            value={stageForm.wastageKg || ''}
+                                            onChange={(e) => setStageForm(p => ({ ...p, wastageKg: e.target.value }))}
+                                            placeholder="e.g. 2.5"
+                                            className="w-full border border-sidebar-hover rounded-md p-2 bg-card-bg text-text-main text-xs focus:outline-none focus:border-primary"
+                                        />
+                                        <span className="text-[10px] text-sidebar-text mt-1 block">
+                                            Lumps or unrecoverable scrap
+                                        </span>
+                                    </div>
 
-                            <div>
-                                <label className="block text-[10px] font-bold text-sidebar-text mb-1 uppercase tracking-wider">
-                                    Return to Store (Kg / Rolls)
-                                </label>
-                                <input
-                                    type="number"
-                                    step="0.001"
-                                    min="0"
-                                    value={stageForm.returnToStore || ''}
-                                    onChange={(e) => setStageForm(p => ({ ...p, returnToStore: e.target.value }))}
-                                    placeholder="e.g. 50"
-                                    className="w-full border border-sidebar-hover rounded-md p-2 bg-card-bg text-text-main text-xs focus:outline-none focus:border-primary"
-                                />
-                                <span className="text-[10px] text-sidebar-text mt-1 block">
-                                    Unused material returned to inventory
-                                </span>
-                            </div>
+                                    <div>
+                                        <label className="block text-[10px] font-bold text-sidebar-text mb-1 uppercase tracking-wider">
+                                            Return to Store (Kg)
+                                        </label>
+                                        <input
+                                            type="number"
+                                            step="0.001"
+                                            min="0"
+                                            disabled={Boolean(reconciliation?.hasOnlyManualUnregistered)}
+                                            value={stageForm.returnToStore || ''}
+                                            onChange={(e) => setStageForm(p => ({ ...p, returnToStore: e.target.value }))}
+                                            placeholder="e.g. 50"
+                                            className="w-full border border-sidebar-hover rounded-md p-2 bg-card-bg text-text-main text-xs focus:outline-none focus:border-primary disabled:opacity-45 disabled:cursor-not-allowed"
+                                        />
+                                        <span className="text-[10px] text-sidebar-text mt-1 block">
+                                            {reconciliation?.hasOnlyManualUnregistered
+                                                ? 'Manual rolls are not in the inventory register.'
+                                                : 'Unused material returned to inventory'}
+                                        </span>
+                                    </div>
+                                </>
+                            )}
                         </div>
+
+                        {reconciliation?.hasRegisterRolls && (
+                            <RollReconciliationSection
+                                workOrderId={workOrder._id}
+                                activeStageName={activeStage.stageName}
+                                isAdmin={isAdmin}
+                                reconciliation={reconciliation}
+                                onReconciliationUpdated={(nextRec) => setReconciliation(nextRec)}
+                            />
+                        )}
+
+                        {reconciliation?.hasRegisterRolls && (reconciliation.unreconciledRolls || []).length > 0 && (currentStageIndexInActive === nonSkippedStages.length - 1 || isBalingPackingStage) && (
+                            <div className="p-3 rounded-lg bg-amber-500/15 border border-amber-400/40 space-y-2 text-xs">
+                                <div className="font-bold text-amber-300 flex items-center gap-1.5">
+                                    <AlertTriangle size={14} />
+                                    <span>
+                                        Final stage completion requires all issued rolls to be reconciled (Unreconciled: {reconciliation.unreconciledRolls.map((r) => `${r.rollNo}: ${r.unreconciledKg} Kg`).join(', ')}).
+                                    </span>
+                                </div>
+                                {isAdmin && (
+                                    <div className="space-y-1.5">
+                                        <label className="inline-flex items-center gap-2 cursor-pointer text-[11px] font-semibold text-white">
+                                            <input
+                                                type="checkbox"
+                                                checked={reconciliationOverride}
+                                                onChange={(e) => setReconciliationOverride(e.target.checked)}
+                                                className="accent-amber-400"
+                                            />
+                                            <span>Tenant Admin Override: Complete final stage with unreconciled rolls</span>
+                                        </label>
+                                        {reconciliationOverride && (
+                                            <input
+                                                type="text"
+                                                required
+                                                value={reconciliationOverrideReason}
+                                                onChange={(e) => setReconciliationOverrideReason(e.target.value)}
+                                                placeholder="Mandatory override reason..."
+                                                className="w-full border border-amber-400/50 rounded p-2 bg-card-bg text-text-main text-xs"
+                                            />
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+                        )}
 
                         <div className="pt-2 flex justify-end">
                             <button
@@ -1026,6 +1161,16 @@ export default function ProductionStageMonitor({ workOrderId, onSelectWorkOrder 
                             </button>
                         </div>
                     </form>
+                </div>
+            )}
+
+            {/* Read-only Material Traceability Overview */}
+            {workOrder?._id && (
+                <div className="bg-card-bg border border-border rounded-xl p-5 shadow-2xs">
+                    <WorkOrderMaterialTraceability
+                        workOrderId={workOrder._id}
+                        refreshKey={`${workOrder.updatedAt || ''}_${reconciliation?.movements?.length || 0}`}
+                    />
                 </div>
             )}
 

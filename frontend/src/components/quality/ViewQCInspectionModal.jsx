@@ -1,7 +1,7 @@
-import { X, ShieldCheck, ShieldAlert, Award, FileText, CheckCircle2, XCircle, AlertCircle, Calendar, User, Package, Layers } from 'lucide-react';
+import { X, ShieldCheck, ShieldAlert, Award, FileText, CheckCircle2, XCircle, AlertCircle, Calendar, User, Package, Layers, Edit3 } from 'lucide-react';
 import { formatDateTime } from '../../utils/dateUtils';
 
-export default function ViewQCInspectionModal({ isOpen, inspection, onClose }) {
+export default function ViewQCInspectionModal({ isOpen, inspection, onClose, canEdit = false, onEdit = null }) {
     if (!isOpen || !inspection) return null;
 
     const isInbound = (inspection.inspectionType || 'INBOUND').toUpperCase() === 'INBOUND';
@@ -190,19 +190,34 @@ export default function ViewQCInspectionModal({ isOpen, inspection, onClose }) {
                     </div>
                 )}
 
-                {/* Immutable Record Notice & Close */}
+                {/* Immutable Record Notice & Actions */}
                 <div className="flex items-center justify-between pt-3 border-t border-border">
                     <div className="flex items-center gap-1.5 text-text-muted text-[11px]">
                         <ShieldCheck size={14} className="text-primary" />
-                        <span>Immutable Quality Audit Ledger Record (Read-Only)</span>
+                        <span>Quality Audit Ledger Record</span>
                     </div>
-                    <button
-                        type="button"
-                        onClick={onClose}
-                        className="px-4 py-2 bg-card-bg hover:bg-app-bg border border-border text-text-main font-bold rounded-lg text-xs transition-colors cursor-pointer"
-                    >
-                        Close
-                    </button>
+                    <div className="flex items-center gap-2.5">
+                        {canEdit && onEdit && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    onClose?.();
+                                    onEdit(inspection);
+                                }}
+                                className="flex items-center gap-1.5 px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-lg text-xs transition-colors shadow-xs cursor-pointer"
+                            >
+                                <Edit3 size={14} />
+                                <span>Edit</span>
+                            </button>
+                        )}
+                        <button
+                            type="button"
+                            onClick={onClose}
+                            className="px-4 py-2 bg-card-bg hover:bg-app-bg border border-border text-text-main font-bold rounded-lg text-xs transition-colors cursor-pointer"
+                        >
+                            Close
+                        </button>
+                    </div>
                 </div>
             </div>
         </div>
