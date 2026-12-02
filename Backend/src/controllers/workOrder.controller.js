@@ -47,6 +47,64 @@ const {
     getSingleRollLifecycle
 } = require('../services/rollMovement.service');
 
+const resolveWorkOrderFabricColour = ({ jobOrderDetails = {}, fgDoc = null, materials = [], bomDoc = null } = {}) => {
+    const cleanStr = (v) => {
+        if (v === null || v === undefined) return '';
+        const s = String(v).trim();
+        if (!s || /^(not applicable|n\/?a|none|-|null|undefined)$/i.test(s)) return '';
+        return s;
+    };
+
+    const explicit = cleanStr(jobOrderDetails?.materialColour);
+    if (explicit) return explicit;
+
+    const fgCol = cleanStr(fgDoc?.materialColour) || cleanStr(fgDoc?.color);
+    if (fgCol) return fgCol;
+
+    const collected = [];
+    const seen = new Set();
+    const addColour = (val) => {
+        const c = cleanStr(val);
+        if (!c) return;
+        const key = c.toLowerCase();
+        if (!seen.has(key)) {
+            seen.add(key);
+            collected.push(c);
+        }
+    };
+
+    // Check Work Order linked raw materials (PRIMARY_FABRIC first, then others)
+    const matList = Array.isArray(materials) ? materials : [];
+    const sortedMats = [...matList].sort((a, b) => (a?.role === 'PRIMARY_FABRIC' ? -1 : b?.role === 'PRIMARY_FABRIC' ? 1 : 0));
+    for (const m of sortedMats) {
+        const rm = m?.rawMaterial && typeof m.rawMaterial === 'object' ? m.rawMaterial : null;
+        if (!rm) continue;
+        addColour(rm.materialColour);
+        addColour(rm.color);
+        if (Array.isArray(rm.colors)) rm.colors.forEach(addColour);
+    }
+
+    // Fallback to BOM raw materials if WO materials weren't populated
+    if (collected.length === 0 && Array.isArray(bomDoc?.items)) {
+        for (const it of bomDoc.items) {
+            const rm = it?.rawMaterial && typeof it.rawMaterial === 'object' ? it.rawMaterial : null;
+            if (!rm) continue;
+            addColour(rm.materialColour);
+            addColour(rm.color);
+            if (Array.isArray(rm.colors)) rm.colors.forEach(addColour);
+        }
+    }
+
+    // Fallback to assigned rolls
+    if (collected.length === 0 && Array.isArray(jobOrderDetails?.rolls)) {
+        for (const r of jobOrderDetails.rolls) {
+            addColour(r?.color || r?.materialColour);
+        }
+    }
+
+    return collected.join(', ');
+};
+
 const computeWoTargetMetrics = (targetQtyPcs, fgDoc, bomDoc = null) => {
     const targetPcs = Math.max(0, Number(targetQtyPcs || 0));
     const spec = resolveBagWeightSpec(fgDoc, bomDoc);
@@ -136,8 +194,75 @@ const enrichWorkOrderWithUnits = (woDoc, bomByFgId = null) => {
             inksInput: woObj.inks,
             inkDetailsInput: woObj.inkDetails,
             expectedDeliveryDate: woObj.jobOrderDetails?.expectedDeliveryDate,
-            orderConfirmed: woObj.jobOrderDetails?.orderConfirmed
+            orderConfirmed: woObj.jobOrderDetails?.orderConfirmed,
+            materialsInput: woObj.materials,
+            bomDoc
         });
+    } else {
+        const nextSpec = { ...woObj.jobSpec };
+        let specChanged = false;
+        if (nextSpec.fabric && !String(nextSpec.fabric.baseColour || '').trim()) {
+            const backfilledCol = resolveWorkOrderFabricColour({
+                jobOrderDetails: woObj.jobOrderDetails,
+                fgDoc: fgObj,
+                materials: woObj.materials,
+                bomDoc
+            });
+            if (backfilledCol) {
+                nextSpec.fabric = {
+                    ...nextSpec.fabric,
+                    baseColour: backfilledCol
+                };
+                specChanged = true;
+            }
+        }
+        if (nextSpec.printing && nextSpec.printing.category !== 'Plain' && nextSpec.printing.printSides !== 'NONE') {
+            const rebuiltSpec = buildWorkOrderJobSpec({
+                fgDoc: fgObj,
+                customerDoc: woObj.customer && typeof woObj.customer === 'object' ? woObj.customer : null,
+                targetQty: targetPcs,
+                targetKg,
+                priority: woObj.priority,
+                salesOrderNumber: woObj.salesOrderNumber,
+                jobOrderDetails: woObj.jobOrderDetails,
+                inksInput: woObj.inks,
+                inkDetailsInput: woObj.inkDetails,
+                expectedDeliveryDate: woObj.jobOrderDetails?.expectedDeliveryDate,
+                orderConfirmed: woObj.jobOrderDetails?.orderConfirmed,
+                materialsInput: woObj.materials,
+                bomDoc
+            });
+            const existingFront = Array.isArray(nextSpec.printing.frontColourNames) ? nextSpec.printing.frontColourNames : [];
+            const existingBack = Array.isArray(nextSpec.printing.backColourNames) ? nextSpec.printing.backColourNames : [];
+            if ((existingFront.length === 0 && rebuiltSpec.printing.frontColourNames.length > 0)
+                || (existingBack.length === 0 && rebuiltSpec.printing.backColourNames.length > 0)) {
+                nextSpec.printing = {
+                    ...nextSpec.printing,
+                    frontColoursCount: nextSpec.printing.frontColoursCount || rebuiltSpec.printing.frontColoursCount,
+                    backColoursCount: nextSpec.printing.backColoursCount || rebuiltSpec.printing.backColoursCount,
+                    frontColourNames: existingFront.length > 0 ? existingFront : rebuiltSpec.printing.frontColourNames,
+                    backColourNames: existingBack.length > 0 ? existingBack : rebuiltSpec.printing.backColourNames
+                };
+                specChanged = true;
+            }
+        }
+        if (specChanged) {
+            woObj.jobSpec = nextSpec;
+        }
+    }
+    if (woObj.jobOrderDetails && !String(woObj.jobOrderDetails.materialColour || '').trim()) {
+        const backfilledJodCol = woObj.jobSpec?.fabric?.baseColour || resolveWorkOrderFabricColour({
+            jobOrderDetails: woObj.jobOrderDetails,
+            fgDoc: fgObj,
+            materials: woObj.materials,
+            bomDoc
+        });
+        if (backfilledJodCol) {
+            woObj.jobOrderDetails = {
+                ...woObj.jobOrderDetails,
+                materialColour: backfilledJodCol
+            };
+        }
     }
     if (!woObj.printInstructions) {
         woObj.printInstructions = {
@@ -259,7 +384,9 @@ const buildWorkOrderJobSpec = ({
     inksInput = [],
     inkDetailsInput = [],
     expectedDeliveryDate = null,
-    orderConfirmed = false
+    orderConfirmed = false,
+    materialsInput = [],
+    bomDoc = null
 } = {}) => {
     const jod = jobOrderDetails || {};
     const dim = fgDoc?.dimensions;
@@ -274,9 +401,6 @@ const buildWorkOrderJobSpec = ({
             : rawSides === 'BACK_ONLY'
                 ? 'Back only'
                 : 'None';
-
-    const frontCount = cat === 'Plain' ? 0 : Number(jod.frontColours ?? jod.printSpec?.frontColours ?? 0);
-    const backCount = cat === 'Plain' ? 0 : Number(jod.backColours ?? jod.printSpec?.backColours ?? 0);
 
     const normalizedInks = Array.isArray(inkDetailsInput) && inkDetailsInput.length > 0
         ? inkDetailsInput
@@ -300,6 +424,38 @@ const buildWorkOrderJobSpec = ({
             : []);
 
     const { frontInks: frontInkNames, backInks: backInkNames } = extractSideColourLists(normalizedInks);
+    const dedupeColourNames = (arr = []) => {
+        const seen = new Set();
+        const out = [];
+        for (const item of arr) {
+            const name = normalizeInkColourName(item);
+            if (!name) continue;
+            const key = name.toLowerCase();
+            if (!seen.has(key)) {
+                seen.add(key);
+                out.push(name);
+            }
+        }
+        return out;
+    };
+    const jodFrontList = Array.isArray(jod.frontColorsList) && jod.frontColorsList.length > 0
+        ? jod.frontColorsList
+        : (Array.isArray(jod.printSpec?.frontColorsList) ? jod.printSpec.frontColorsList : []);
+    const jodBackList = Array.isArray(jod.backColorsList) && jod.backColorsList.length > 0
+        ? jod.backColorsList
+        : (Array.isArray(jod.printSpec?.backColorsList) ? jod.printSpec.backColorsList : []);
+
+    const isPlainJob = cat === 'Plain' || rawSides === 'NONE';
+    const allowFront = !isPlainJob && (rawSides === 'FRONT_ONLY' || rawSides === 'BOTH');
+    const allowBack = !isPlainJob && (rawSides === 'BACK_ONLY' || rawSides === 'BOTH');
+    const mergedFrontColourNames = allowFront ? dedupeColourNames([...jodFrontList, ...frontInkNames]) : [];
+    const mergedBackColourNames = allowBack ? dedupeColourNames([...jodBackList, ...backInkNames]) : [];
+    const frontCount = allowFront
+        ? Number(jod.frontColours ?? jod.frontColorsQty ?? jod.printSpec?.frontColours ?? jod.printSpec?.frontColorsQty ?? mergedFrontColourNames.length ?? 0)
+        : 0;
+    const backCount = allowBack
+        ? Number(jod.backColours ?? jod.backColorsQty ?? jod.printSpec?.backColours ?? jod.printSpec?.backColorsQty ?? mergedBackColourNames.length ?? 0)
+        : 0;
 
     const fSizeW = jod.fabricSizeInInch?.width;
     const fSizeL = jod.fabricSizeInInch?.length;
@@ -325,7 +481,7 @@ const buildWorkOrderJobSpec = ({
         fabric: {
             quality: jod.materialQualityFabric || fgDoc?.materialQualityFabric || '',
             lamination: jod.fabricLaminationType || fgDoc?.fabricLaminationType || fgDoc?.laminationType || '',
-            baseColour: jod.materialColour || fgDoc?.materialColour || '',
+            baseColour: resolveWorkOrderFabricColour({ jobOrderDetails: jod, fgDoc, materials: materialsInput, bomDoc }),
             gsm: formatGsmClean(jod.fabricGrammage || fgGsm),
             fabricSize: (fSizeW && fSizeL) ? `${fSizeW} x ${fSizeL} inch` : ''
         },
@@ -334,9 +490,9 @@ const buildWorkOrderJobSpec = ({
             printSides: rawSides,
             printSidesLabel: sidesLabel,
             frontColoursCount: frontCount,
-            frontColourNames: frontInkNames,
+            frontColourNames: mergedFrontColourNames,
             backColoursCount: backCount,
-            backColourNames: backInkNames,
+            backColourNames: mergedBackColourNames,
             method: cat === 'Plain' ? '' : 'Flexo',
             differsFromFg
         },
@@ -760,6 +916,12 @@ const createWorkOrder = async (req, res) => {
 
         // Step B: Build optional Job Order / Job Card details with full Roll Traceability & FIFO auto-allocation
         const rawJobDetails = incomingJobDetails || {};
+        const resolvedFabricColour = resolveWorkOrderFabricColour({
+            jobOrderDetails: rawJobDetails,
+            fgDoc,
+            materials: resolvedMaterials,
+            bomDoc: activeBom
+        });
         const rawIncomingDesc = req.body.description || rawJobDetails.description || req.body.remarks || rawJobDetails.remarks || '';
         const fgDimStr = fgDoc?.dimensions?.width && fgDoc?.dimensions?.length
             ? `${fgDoc.dimensions.width} x ${fgDoc.dimensions.length} ${fgDoc.dimensions.unit || 'cm'}`
@@ -772,7 +934,7 @@ const createWorkOrder = async (req, res) => {
                 fgGsm: fgDoc?.fabricGSM ?? fgDoc?.gsm ?? fgDoc?.fabricGsm ?? '',
                 materialQualityFabric: rawJobDetails.materialQualityFabric || fgDoc?.materialQualityFabric || '',
                 fabricLaminationType: rawJobDetails.fabricLaminationType || fgDoc?.fabricLaminationType || fgDoc?.laminationType || '',
-                materialColour: rawJobDetails.materialColour || fgDoc?.materialColour || '',
+                materialColour: resolvedFabricColour,
                 fabricGrammage: rawJobDetails.fabricGrammage || '',
                 fabricWidthInch: rawJobDetails.fabricSizeInInch?.width || '',
                 fabricLengthInch: rawJobDetails.fabricSizeInInch?.length || '',
@@ -780,6 +942,8 @@ const createWorkOrder = async (req, res) => {
                 printSides: rawJobDetails.printSides || rawJobDetails.printSpec?.printSides || 'BOTH',
                 frontColours: rawJobDetails.frontColours ?? rawJobDetails.printSpec?.frontColours ?? 0,
                 backColours: rawJobDetails.backColours ?? rawJobDetails.printSpec?.backColours ?? 0,
+                frontColorsList: rawJobDetails.frontColorsList || rawJobDetails.printSpec?.frontColorsList || [],
+                backColorsList: rawJobDetails.backColorsList || rawJobDetails.printSpec?.backColorsList || [],
                 inkDetails: rawInkDetails,
                 targetBags: numTargetQty,
                 targetKg: targetMetrics.targetKg
@@ -1068,7 +1232,7 @@ const createWorkOrder = async (req, res) => {
             jobDescriptionPrintSide: rawJobDetails.jobDescriptionPrintSide || '',
             materialQualityFabric: rawJobDetails.materialQualityFabric || '',
             fabricLaminationType: rawJobDetails.fabricLaminationType || '',
-            materialColour: rawJobDetails.materialColour || '',
+            materialColour: rawJobDetails.materialColour || resolvedFabricColour || '',
             printingColour: rawJobDetails.printingColour || '',
             fabricGrammage: rawJobDetails.fabricGrammage || '',
             bagWeightGms: rawJobDetails.bagWeightGms !== undefined && rawJobDetails.bagWeightGms !== '' && rawJobDetails.bagWeightGms !== null
@@ -1143,7 +1307,9 @@ const createWorkOrder = async (req, res) => {
             inksInput: cleanedInksArr,
             inkDetailsInput: cleanedInkDetails,
             expectedDeliveryDate: jobOrderDetails.expectedDeliveryDate,
-            orderConfirmed: jobOrderDetails.orderConfirmed
+            orderConfirmed: jobOrderDetails.orderConfirmed,
+            materialsInput: resolvedMaterials,
+            bomDoc: activeBom
         });
 
         const woDocs = await WorkOrder.create([{
@@ -2674,6 +2840,27 @@ const updateWorkOrder = async (req, res) => {
                 ...currentJOD,
                 ...jobOrderDetails
             };
+            const cleanColorList = (list) => Array.isArray(list)
+                ? list.map((c) => String(c || '').trim()).filter(Boolean)
+                : undefined;
+            if (jobOrderDetails.frontColorsList !== undefined) {
+                updatedJOD.frontColorsList = cleanColorList(jobOrderDetails.frontColorsList) || [];
+            } else if (jobOrderDetails.printSpec?.frontColorsList !== undefined) {
+                updatedJOD.frontColorsList = cleanColorList(jobOrderDetails.printSpec.frontColorsList) || [];
+            }
+            if (jobOrderDetails.backColorsList !== undefined) {
+                updatedJOD.backColorsList = cleanColorList(jobOrderDetails.backColorsList) || [];
+            } else if (jobOrderDetails.printSpec?.backColorsList !== undefined) {
+                updatedJOD.backColorsList = cleanColorList(jobOrderDetails.printSpec.backColorsList) || [];
+            }
+            if (updatedJOD.printSpec) {
+                updatedJOD.printSpec = {
+                    ...(currentJOD.printSpec || {}),
+                    ...(jobOrderDetails.printSpec || {}),
+                    frontColorsList: updatedJOD.frontColorsList ?? updatedJOD.printSpec.frontColorsList ?? [],
+                    backColorsList: updatedJOD.backColorsList ?? updatedJOD.printSpec.backColorsList ?? []
+                };
+            }
             if (jobOrderDetails.assignedOperators !== undefined) {
                 updatedJOD.assignedOperators = await getValidOperatorIds(jobOrderDetails.assignedOperators, tenantId);
             }
@@ -2723,7 +2910,9 @@ const updateWorkOrder = async (req, res) => {
             inksInput: workOrder.inks,
             inkDetailsInput: workOrder.inkDetails,
             expectedDeliveryDate: workOrder.jobOrderDetails?.expectedDeliveryDate,
-            orderConfirmed: workOrder.jobOrderDetails?.orderConfirmed
+            orderConfirmed: workOrder.jobOrderDetails?.orderConfirmed,
+            materialsInput: workOrder.materials,
+            bomDoc: bomDocForTarget
         });
 
         const effectiveSoId = incomingSoId !== undefined ? incomingSoId : workOrder.salesOrder;

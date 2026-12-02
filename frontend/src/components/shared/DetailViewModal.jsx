@@ -1727,6 +1727,24 @@ const MASTER_SCHEMAS = {
                 { label: 'Expected Delivery', key: (r) => r.jobOrderDetails?.expectedDeliveryDate, type: 'date' },
                 { label: 'Product Category', key: (r) => r.jobOrderDetails?.productCategory || '-' },
                 { label: 'Material Quality', key: (r) => r.jobOrderDetails?.materialQualityFabric || '-' },
+                {
+                    label: 'Fabric Colour',
+                    key: (r) => {
+                        const direct = r.jobSpec?.fabric?.baseColour || r.jobOrderDetails?.materialColour || r.finishedGood?.materialColour || r.finishedGood?.color;
+                        if (direct) return direct;
+                        const cols = [];
+                        (r.materials || []).forEach((m) => {
+                            const rm = m?.rawMaterial && typeof m.rawMaterial === 'object' ? m.rawMaterial : null;
+                            const c = rm?.materialColour || rm?.color || (Array.isArray(rm?.colors) ? rm.colors[0] : '');
+                            if (c && !cols.includes(c)) cols.push(c);
+                        });
+                        (r.jobOrderDetails?.rolls || []).forEach((roll) => {
+                            const c = roll?.color || roll?.materialColour;
+                            if (c && !cols.includes(c)) cols.push(c);
+                        });
+                        return cols.length > 0 ? cols.join(', ') : '-';
+                    }
+                },
                 { label: 'Grammage', key: (r) => r.jobOrderDetails?.fabricGrammage ? `${r.jobOrderDetails.fabricGrammage} GSM` : '-' },
                 { label: 'Lamination', key: (r) => r.jobOrderDetails?.fabricLaminationType || '-' },
                 { label: 'Bag Weight', key: (r) => r.jobOrderDetails?.bagWeightGms ? `${r.jobOrderDetails.bagWeightGms} gms` : '-' },
@@ -1754,8 +1772,25 @@ const MASTER_SCHEMAS = {
                         <div className="p-2.5 bg-app-bg border border-border rounded-lg space-y-1">
                             <div className="text-[10px] font-bold uppercase tracking-wider text-primary">Fabric</div>
                             <div><span className="text-text-muted">Quality:</span> <strong>{f.quality || '-'}</strong></div>
+                            <div>
+                                <span className="text-text-muted">Colour:</span>{' '}
+                                <strong>{(() => {
+                                    const direct = f.baseColour || r.jobOrderDetails?.materialColour || r.finishedGood?.materialColour || r.finishedGood?.color;
+                                    if (direct) return direct;
+                                    const cols = [];
+                                    (r.materials || []).forEach((m) => {
+                                        const rm = m?.rawMaterial && typeof m.rawMaterial === 'object' ? m.rawMaterial : null;
+                                        const c = rm?.materialColour || rm?.color || (Array.isArray(rm?.colors) ? rm.colors[0] : '');
+                                        if (c && !cols.includes(c)) cols.push(c);
+                                    });
+                                    (r.jobOrderDetails?.rolls || []).forEach((roll) => {
+                                        const c = roll?.color || roll?.materialColour;
+                                        if (c && !cols.includes(c)) cols.push(c);
+                                    });
+                                    return cols.length > 0 ? cols.join(', ') : '-';
+                                })()}</strong>
+                            </div>
                             <div><span className="text-text-muted">Lamination:</span> <strong>{f.lamination || '-'}</strong></div>
-                            <div><span className="text-text-muted">Colour:</span> <strong>{f.baseColour || '-'}</strong></div>
                             <div><span className="text-text-muted">GSM:</span> <strong>{formatGsmClean(f.gsm) || '-'}</strong></div>
                             <div><span className="text-text-muted">Fabric Size:</span> <strong>{f.fabricSize || '-'}</strong></div>
                         </div>
@@ -1770,14 +1805,71 @@ const MASTER_SCHEMAS = {
                             </div>
                             {isPlain ? (
                                 <div className="font-semibold text-text-muted">Plain - no printing</div>
-                            ) : (
-                                <>
-                                    <div><span className="text-text-muted">Category:</span> <strong>{pr.category || 'Print'}</strong></div>
-                                    <div><span className="text-text-muted">Print Sides:</span> <strong>{pr.printSidesLabel || '-'} ({pr.method || 'Flexo'})</strong></div>
-                                    <div><span className="text-text-muted">Front:</span> <strong>{pluralColour(pr.frontColoursCount)}{Array.isArray(pr.frontColourNames) && pr.frontColourNames.length > 0 ? ` - ${pr.frontColourNames.join(', ')}` : ''}</strong></div>
-                                    <div><span className="text-text-muted">Back:</span> <strong>{pluralColour(pr.backColoursCount)}{Array.isArray(pr.backColourNames) && pr.backColourNames.length > 0 ? ` - ${pr.backColourNames.join(', ')}` : ''}</strong></div>
-                                </>
-                            )}
+                            ) : (() => {
+                                const effectiveSides = pr.printSides || r.jobOrderDetails?.printSides || r.jobOrderDetails?.printSpec?.printSides || 'BOTH';
+                                const sidesLabel = pr.printSidesLabel || (
+                                    effectiveSides === 'BOTH' ? 'Front & Back'
+                                        : effectiveSides === 'FRONT_ONLY' ? 'Front only'
+                                            : effectiveSides === 'BACK_ONLY' ? 'Back only'
+                                                : '-'
+                                );
+                                const dedupeCols = (arr) => {
+                                    const seen = new Set();
+                                    const out = [];
+                                    for (const item of arr) {
+                                        const s = String(item || '').trim();
+                                        if (!s) continue;
+                                        const k = s.toLowerCase();
+                                        if (!seen.has(k)) {
+                                            seen.add(k);
+                                            out.push(s);
+                                        }
+                                    }
+                                    return out;
+                                };
+                                const jod = r.jobOrderDetails || {};
+                                const inkFront = (r.inkDetails || [])
+                                    .filter((i) => i?.name && (!i.side || i.side === 'FRONT' || i.side === 'BOTH'))
+                                    .map((i) => i.name);
+                                const inkBack = (r.inkDetails || [])
+                                    .filter((i) => i?.name && (!i.side || i.side === 'BACK' || i.side === 'BOTH'))
+                                    .map((i) => i.name);
+                                const frontNames = dedupeCols([
+                                    ...(Array.isArray(pr.frontColourNames) ? pr.frontColourNames : []),
+                                    ...(Array.isArray(jod.frontColorsList) ? jod.frontColorsList : []),
+                                    ...(Array.isArray(jod.printSpec?.frontColorsList) ? jod.printSpec.frontColorsList : []),
+                                    ...inkFront
+                                ]);
+                                const backNames = dedupeCols([
+                                    ...(Array.isArray(pr.backColourNames) ? pr.backColourNames : []),
+                                    ...(Array.isArray(jod.backColorsList) ? jod.backColorsList : []),
+                                    ...(Array.isArray(jod.printSpec?.backColorsList) ? jod.printSpec.backColorsList : []),
+                                    ...inkBack
+                                ]);
+                                const frontCount = Number(pr.frontColoursCount ?? jod.frontColours ?? jod.frontColorsQty ?? jod.printSpec?.frontColours ?? frontNames.length ?? 0);
+                                const backCount = Number(pr.backColoursCount ?? jod.backColours ?? jod.backColorsQty ?? jod.printSpec?.backColours ?? backNames.length ?? 0);
+                                const showFront = effectiveSides === 'FRONT_ONLY' || effectiveSides === 'BOTH';
+                                const showBack = effectiveSides === 'BACK_ONLY' || effectiveSides === 'BOTH';
+
+                                return (
+                                    <>
+                                        <div><span className="text-text-muted">Category:</span> <strong>{pr.category || 'Print'}</strong></div>
+                                        <div><span className="text-text-muted">Print Sides:</span> <strong>{sidesLabel} ({pr.method || 'Flexo'})</strong></div>
+                                        {showFront && (
+                                            <div>
+                                                <span className="text-text-muted">Front Colours ({frontCount}):</span>{' '}
+                                                <strong>{frontNames.length > 0 ? frontNames.join(', ') : pluralColour(frontCount)}</strong>
+                                            </div>
+                                        )}
+                                        {showBack && (
+                                            <div>
+                                                <span className="text-text-muted">Back Colours ({backCount}):</span>{' '}
+                                                <strong>{backNames.length > 0 ? backNames.join(', ') : pluralColour(backCount)}</strong>
+                                            </div>
+                                        )}
+                                    </>
+                                );
+                            })()}
                         </div>
                         <div className="p-2.5 bg-app-bg border border-border rounded-lg space-y-1">
                             <div className="text-[10px] font-bold uppercase tracking-wider text-primary">Order</div>

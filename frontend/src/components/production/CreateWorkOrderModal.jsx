@@ -302,13 +302,30 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
             setFabricLaminationType(fgObj.laminationType || fgObj.fabricLaminationType);
         }
         if (fgObj.materialQualityFabric) setMaterialQualityFabric(fgObj.materialQualityFabric);
-        if (fgObj.materialColour) setMaterialColour(fgObj.materialColour);
+        const fgColour = fgObj.materialColour || fgObj.color || '';
+        if (fgColour) setMaterialColour(fgColour);
 
         const printDef = resolveFgPrintDefaults(fgObj);
         setProductCategory(printDef.category);
         setPrintSides(printDef.printSides);
         setFrontColours(printDef.frontColours);
         setBackColours(printDef.backColours);
+        const fgFrontList = Array.isArray(fgObj.frontColorsList) && fgObj.frontColorsList.length > 0
+            ? fgObj.frontColorsList
+            : (Array.isArray(fgObj.printSpec?.frontColorsList) ? fgObj.printSpec.frontColorsList : []);
+        const fgBackList = Array.isArray(fgObj.backColorsList) && fgObj.backColorsList.length > 0
+            ? fgObj.backColorsList
+            : (Array.isArray(fgObj.printSpec?.backColorsList) ? fgObj.printSpec.backColorsList : []);
+        setFrontColorsList(
+            printDef.category === 'Plain' || printDef.printSides === 'NONE' || printDef.printSides === 'BACK_ONLY'
+                ? []
+                : Array.from({ length: Math.max(printDef.frontColours, fgFrontList.length) }, (_, i) => fgFrontList[i] || '')
+        );
+        setBackColorsList(
+            printDef.category === 'Plain' || printDef.printSides === 'NONE' || printDef.printSides === 'FRONT_ONLY'
+                ? []
+                : Array.from({ length: Math.max(printDef.backColours, fgBackList.length) }, (_, i) => fgBackList[i] || '')
+        );
     };
 
     // Auto-generate descriptive summary from key form variables
@@ -334,6 +351,8 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
             printSides,
             frontColours,
             backColours,
+            frontColorsList,
+            backColorsList,
             inkDetails,
             targetBags: targetQuantity,
             targetKg
@@ -352,7 +371,8 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
         finishedGood, productCategory, materialColour, printingColour,
         materialQualityFabric, fabricGrammage, fabricLaminationType,
         fabricWidthInch, fabricLengthInch, printSides, frontColours, backColours,
-        inkDetails, targetQuantity, targetKg, isDescriptionManuallyEdited, finishedGoods
+        frontColorsList, backColorsList, inkDetails, targetQuantity, targetKg,
+        isDescriptionManuallyEdited, finishedGoods
     ]);
 
     // Helper to apply a selected Sales Order Line to the WO form
@@ -525,12 +545,34 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                     setOrderDate(getTodayLocalDateString());
                 }
             }
-            setProductCategory(jod.productCategory || 'Print');
-            setPrintSides(jod.printSides || (jod.printSpec?.printSides) || 'BOTH');
-            setFrontColours(jod.frontColours !== undefined && jod.frontColours !== null ? jod.frontColours : (jod.printSpec?.frontColours ?? 1));
-            setBackColours(jod.backColours !== undefined && jod.backColours !== null ? jod.backColours : (jod.printSpec?.backColours ?? 1));
-            setFrontColorsList(jod.frontColorsList || []);
-            setBackColorsList(jod.backColorsList || []);
+            const resolvedCategory = jod.productCategory || 'Print';
+            const resolvedSides = jod.printSides || (jod.printSpec?.printSides) || 'BOTH';
+            const resolvedFrontQty = jod.frontColours !== undefined && jod.frontColours !== null ? jod.frontColours : (jod.printSpec?.frontColours ?? 1);
+            const resolvedBackQty = jod.backColours !== undefined && jod.backColours !== null ? jod.backColours : (jod.printSpec?.backColours ?? 1);
+            const savedFrontList = (Array.isArray(jod.frontColorsList) && jod.frontColorsList.length > 0)
+                ? jod.frontColorsList
+                : ((Array.isArray(jod.printSpec?.frontColorsList) && jod.printSpec.frontColorsList.length > 0)
+                    ? jod.printSpec.frontColorsList
+                    : (Array.isArray(workOrderToEdit.jobSpec?.printing?.frontColourNames) ? workOrderToEdit.jobSpec.printing.frontColourNames : []));
+            const savedBackList = (Array.isArray(jod.backColorsList) && jod.backColorsList.length > 0)
+                ? jod.backColorsList
+                : ((Array.isArray(jod.printSpec?.backColorsList) && jod.printSpec.backColorsList.length > 0)
+                    ? jod.printSpec.backColorsList
+                    : (Array.isArray(workOrderToEdit.jobSpec?.printing?.backColourNames) ? workOrderToEdit.jobSpec.printing.backColourNames : []));
+            setProductCategory(resolvedCategory);
+            setPrintSides(resolvedSides);
+            setFrontColours(resolvedFrontQty);
+            setBackColours(resolvedBackQty);
+            setFrontColorsList(
+                resolvedCategory === 'Plain' || resolvedSides === 'NONE' || resolvedSides === 'BACK_ONLY'
+                    ? []
+                    : Array.from({ length: Math.max(Number(resolvedFrontQty) || 0, savedFrontList.length) }, (_, i) => savedFrontList[i] || '')
+            );
+            setBackColorsList(
+                resolvedCategory === 'Plain' || resolvedSides === 'NONE' || resolvedSides === 'FRONT_ONLY'
+                    ? []
+                    : Array.from({ length: Math.max(Number(resolvedBackQty) || 0, savedBackList.length) }, (_, i) => savedBackList[i] || '')
+            );
             setJobDescriptionPrintColours(jod.jobDescriptionPrintColours || 'One Colour');
             setJobDescriptionPrintSide(jod.jobDescriptionPrintSide || 'Single Side');
             setMaterialQualityFabric(jod.materialQualityFabric || '');
@@ -719,6 +761,10 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                     isSubstituted: false
                 });
                 setBomPrimaryHint(usedFallbackHint ? 'No fabric roll category identified on BOM — using first BOM item as primary.' : '');
+                const rmColour = rmObj?.materialColour || rmObj?.color || (Array.isArray(rmObj?.colors) ? rmObj.colors[0] : '') || '';
+                if (rmColour) {
+                    setMaterialColour((prev) => (prev && prev.trim() ? prev : rmColour));
+                }
             }
 
             const additional = candidateList
@@ -1291,7 +1337,15 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                     printSpec: {
                         printSides: productCategory === 'Plain' ? 'NONE' : printSides,
                         frontColours: productCategory === 'Plain' ? 0 : ((printSides === 'FRONT_ONLY' || printSides === 'BOTH') ? (Number(frontColours) || 1) : 0),
-                        backColours: productCategory === 'Plain' ? 0 : ((printSides === 'BACK_ONLY' || printSides === 'BOTH') ? (Number(backColours) || 1) : 0)
+                        backColours: productCategory === 'Plain' ? 0 : ((printSides === 'BACK_ONLY' || printSides === 'BOTH') ? (Number(backColours) || 1) : 0),
+                        frontColorsQty: productCategory === 'Plain' ? 0 : ((printSides === 'FRONT_ONLY' || printSides === 'BOTH') ? (Number(frontColours) || 1) : 0),
+                        backColorsQty: productCategory === 'Plain' ? 0 : ((printSides === 'BACK_ONLY' || printSides === 'BOTH') ? (Number(backColours) || 1) : 0),
+                        frontColorsList: (productCategory !== 'Plain' && (printSides === 'FRONT_ONLY' || printSides === 'BOTH'))
+                            ? (frontColorsList || []).map((c) => String(c || '').trim()).filter(Boolean)
+                            : [],
+                        backColorsList: (productCategory !== 'Plain' && (printSides === 'BACK_ONLY' || printSides === 'BOTH'))
+                            ? (backColorsList || []).map((c) => String(c || '').trim()).filter(Boolean)
+                            : []
                     },
                     printSides: productCategory === 'Plain' ? 'NONE' : printSides,
                     frontColours: productCategory === 'Plain' ? 0 : ((printSides === 'FRONT_ONLY' || printSides === 'BOTH') ? (Number(frontColours) || 1) : 0),
@@ -1304,10 +1358,14 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                     jobDescriptionPrintSide: productCategory === 'Plain'
                         ? 'Only Plain'
                         : (printSides === 'BOTH' ? 'Double Side' : 'Single Side'),
-                    frontColorsQty: frontColours,
-                    backColorsQty: backColours,
-                    frontColorsList: frontColorsList || [],
-                    backColorsList: backColorsList || [],
+                    frontColorsQty: productCategory === 'Plain' ? 0 : ((printSides === 'FRONT_ONLY' || printSides === 'BOTH') ? (Number(frontColours) || 1) : 0),
+                    backColorsQty: productCategory === 'Plain' ? 0 : ((printSides === 'BACK_ONLY' || printSides === 'BOTH') ? (Number(backColours) || 1) : 0),
+                    frontColorsList: (productCategory !== 'Plain' && (printSides === 'FRONT_ONLY' || printSides === 'BOTH'))
+                        ? (frontColorsList || []).map((c) => String(c || '').trim()).filter(Boolean)
+                        : [],
+                    backColorsList: (productCategory !== 'Plain' && (printSides === 'BACK_ONLY' || printSides === 'BOTH'))
+                        ? (backColorsList || []).map((c) => String(c || '').trim()).filter(Boolean)
+                        : [],
                     materialQualityFabric,
                     fabricLaminationType,
                     materialColour,
@@ -2211,7 +2269,7 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                                         </div>
                                     )}
 
-                                    {frontColorsList?.length > 0 && (
+                                    {(printSides === 'FRONT_ONLY' || printSides === 'BOTH') && frontColorsList?.length > 0 && (
                                         <div className="col-span-full sm:col-span-1 flex flex-col gap-2 mt-1">
                                             {frontColorsList.map((color, index) => (
                                                 <input
@@ -2252,7 +2310,7 @@ export default function CreateWorkOrderModal({ isOpen, onClose, onSuccess, workO
                                         </div>
                                     )}
 
-                                    {backColorsList?.length > 0 && (
+                                    {(printSides === 'BACK_ONLY' || printSides === 'BOTH') && backColorsList?.length > 0 && (
                                         <div className="col-span-full sm:col-span-1 flex flex-col gap-2 mt-1">
                                             {backColorsList.map((color, index) => (
                                                 <input

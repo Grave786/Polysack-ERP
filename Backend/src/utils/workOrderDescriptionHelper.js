@@ -119,6 +119,8 @@ const buildWorkOrderDescription = ({
     printSides = 'BOTH',
     frontColours = 0,
     backColours = 0,
+    frontColorsList = [],
+    backColorsList = [],
     inkDetails = [],
     targetBags = 0,
     targetKg = 0
@@ -162,18 +164,28 @@ const buildWorkOrderDescription = ({
         lines.push('Plain, no printing');
     } else {
         const { frontInks, backInks, unsetSideInks } = extractSideColourLists(inkDetails);
-        if (frontInks.length === 0 && backInks.length === 0 && unsetSideInks.length > 0) {
+        const cleanList = (arr) => dedupePreserveOrder(
+            (Array.isArray(arr) ? arr : [])
+                .map((c) => normalizeInkColourName(c))
+                .filter(Boolean)
+        );
+        const mergedFront = dedupePreserveOrder([...cleanList(frontColorsList), ...frontInks]);
+        const mergedBack = dedupePreserveOrder([...cleanList(backColorsList), ...backInks]);
+        const effectiveFrontCount = Number(frontColours || 0) || mergedFront.length;
+        const effectiveBackCount = Number(backColours || 0) || mergedBack.length;
+
+        if (mergedFront.length === 0 && mergedBack.length === 0 && unsetSideInks.length > 0) {
             lines.push(`Printed with ${unsetSideInks.join(', ')} (side not selected)`);
         } else {
-            const frontSuffix = frontInks.length > 0 ? ` (${frontInks.join(', ')})` : '';
-            const backSuffix = backInks.length > 0 ? ` (${backInks.join(', ')})` : '';
+            const frontSuffix = mergedFront.length > 0 ? ` (${mergedFront.join(', ')})` : '';
+            const backSuffix = mergedBack.length > 0 ? ` (${mergedBack.join(', ')})` : '';
 
             if (printSides === 'BOTH') {
-                lines.push(`Printed on both sides: front ${pluralColour(frontColours)}${frontSuffix}, back ${pluralColour(backColours)}${backSuffix}`);
+                lines.push(`Printed on both sides: front ${pluralColour(effectiveFrontCount)}${frontSuffix}, back ${pluralColour(effectiveBackCount)}${backSuffix}`);
             } else if (printSides === 'FRONT_ONLY') {
-                lines.push(`Printed on the front side only: ${pluralColour(frontColours)}${frontSuffix}`);
+                lines.push(`Printed on the front side only: ${pluralColour(effectiveFrontCount)}${frontSuffix}`);
             } else if (printSides === 'BACK_ONLY') {
-                lines.push(`Printed on the back side only: ${pluralColour(backColours)}${backSuffix}`);
+                lines.push(`Printed on the back side only: ${pluralColour(effectiveBackCount)}${backSuffix}`);
             }
         }
     }
