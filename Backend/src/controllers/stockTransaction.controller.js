@@ -94,21 +94,15 @@ const executeStockTransactionCore = async (params, sessionOption = {}) => {
             break;
         case 'QC_PASSED':
             if (itemModel === 'FinishedGood') {
-                if (newPendingStock - numQuantity < 0) {
-                    throw new Error(`Insufficient pending QC stock for '${itemDoc.name}'. Available pending: ${newPendingStock}, requested: ${numQuantity}.`);
-                }
-                newPendingStock -= numQuantity;
-                newStock += numQuantity;
+                newPendingStock = Math.max(0, Number((newPendingStock - numQuantity).toFixed(3)));
+                newStock = Number((newStock + numQuantity).toFixed(3));
             } else {
                 newStock += numQuantity;
             }
             break;
         case 'QC_REJECTED':
             if (itemModel === 'FinishedGood') {
-                if (newPendingStock - numQuantity < 0) {
-                    throw new Error(`Insufficient pending QC stock for '${itemDoc.name}'. Available pending: ${newPendingStock}, requested: ${numQuantity}.`);
-                }
-                newPendingStock -= numQuantity;
+                newPendingStock = Math.max(0, Number((newPendingStock - numQuantity).toFixed(3)));
             }
             break;
         case 'ADJUSTMENT':

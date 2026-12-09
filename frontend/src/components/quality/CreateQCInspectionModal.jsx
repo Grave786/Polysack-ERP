@@ -68,6 +68,13 @@ export default function CreateQCInspectionModal({
                     if (outboundList.length > 0) {
                         const firstWo = outboundList[0];
                         setSelectedWorkOrderId(firstWo.workOrderId);
+                        if ((defaultType || inspectionType) === 'OUTBOUND') {
+                            setFormData((prev) => ({
+                                ...prev,
+                                passedQty: Math.min(prev.passedQty, firstWo.remainingQuantity),
+                                sampleSize: Math.min(prev.sampleSize, firstWo.remainingQuantity)
+                            }));
+                        }
                     }
                 }
             })

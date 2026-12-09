@@ -8,6 +8,7 @@ const Machine = require('../models/machine.model');
 const Tenant = require('../models/tenant.model');
 const SalesOrder = require('../models/salesOrder.model');
 const ProductionLog = require('../models/productionLog.model');
+const StockTransaction = require('../models/stockTransaction.model');
 const { isTenantAdmin, checkIsSuperAdmin } = require('../middlewares/rbac.middleware');
 const {
     getSoLineId,
@@ -1635,8 +1636,17 @@ const advanceStage = async (req, res) => {
                     });
                 }
             }
-            const previousCompletedOutput = Number(workOrder.completedQuantity || 0);
-            const incrementalOutput = Math.max(0, totalStageQty - previousCompletedOutput);
+            const postedTxnQuery = StockTransaction.find({
+                tenant: tenantId,
+                itemType: 'FINISHED_GOOD',
+                item: workOrder.finishedGood,
+                referenceNumber: workOrder.workOrderNumber,
+                transactionType: { $in: ['PRODUCTION_OUTPUT_PENDING_QC', 'PRODUCTION_OUTPUT'] }
+            }).select('quantity');
+            if (sessionOption.session) postedTxnQuery.session(sessionOption.session);
+            const postedTxns = await postedTxnQuery;
+            const alreadyPostedOutput = Number(postedTxns.reduce((sum, t) => sum + Number(t.quantity || 0), 0).toFixed(3));
+            const incrementalOutput = Math.max(0, Number((totalStageQty - alreadyPostedOutput).toFixed(3)));
 
             if (incrementalOutput > 0) {
                 const txnResult = await executeStockTransactionCore({

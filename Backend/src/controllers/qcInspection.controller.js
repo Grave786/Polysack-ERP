@@ -4,7 +4,88 @@ const WorkOrder = require('../models/workOrder.model');
 const FinishedGood = require('../models/finishedGood.model');
 const RawMaterial = require('../models/rawMaterial.model');
 const GRN = require('../models/grn.model');
+const ProductionLog = require('../models/productionLog.model');
 const { executeStockTransactionCore } = require('./stockTransaction.controller');
+
+/**
+ * SINGLE SOURCE OF TRUTH:
+ * Compute pending QC quantities for a single Work Order:
+ * - totalProduced: sum of ProductionLog quantities for the WO's final NON-SKIPPED stage
+ *   (falling back to legacy stage/WO completedQuantity only when no logs exist for that stage)
+ * - alreadyInspected: sum of passedQty + rejectedQty across non-voided OUTBOUND QC certificates
+ * - remaining: Math.max(0, totalProduced - alreadyInspected)
+ */
+const pendingQcForWorkOrder = async ({ tenantId, workOrder, sessionOption = {}, excludeQcId = null }) => {
+    if (!tenantId || !workOrder) {
+        return { totalProduced: 0, alreadyInspected: 0, remaining: 0, finalStageName: '' };
+    }
+    const tenantObjId = new mongoose.Types.ObjectId(tenantId);
+    const woObjId = new mongoose.Types.ObjectId(workOrder._id || workOrder);
+
+    const stages = Array.isArray(workOrder.stages) ? workOrder.stages : [];
+    const nonSkippedStages = stages.filter((s) => s.status !== 'SKIPPED');
+    const finalStage = nonSkippedStages.length > 0 ? nonSkippedStages[nonSkippedStages.length - 1] : null;
+    const finalStageName = finalStage?.stageName || '';
+
+    let totalProduced = 0;
+    if (finalStageName) {
+        const aggPipeline = [
+            {
+                $match: {
+                    tenant: tenantObjId,
+                    workOrder: woObjId,
+                    $or: [
+                        { stage: finalStageName },
+                        { stageName: finalStageName }
+                    ]
+                }
+            },
+            {
+                $group: {
+                    _id: null,
+                    total: { $sum: '$quantity' },
+                    count: { $sum: 1 }
+                }
+            }
+        ];
+        let aggQuery = ProductionLog.aggregate(aggPipeline);
+        if (sessionOption.session) aggQuery = aggQuery.session(sessionOption.session);
+        const aggResult = await aggQuery;
+        if (aggResult.length > 0 && Number(aggResult[0].count || 0) > 0) {
+            totalProduced = Number(aggResult[0].total || 0);
+        } else {
+            totalProduced = Number(finalStage?.goodOutputQty || finalStage?.completedQuantity || workOrder.completedQuantity || 0);
+        }
+    } else {
+        totalProduced = Number(workOrder.completedQuantity || 0);
+    }
+
+    const qcFilter = {
+        tenant: tenantObjId,
+        inspectionType: 'OUTBOUND',
+        workOrder: woObjId,
+        qcStatus: { $ne: 'VOIDED' },
+        isVoided: { $ne: true }
+    };
+    if (excludeQcId) {
+        qcFilter._id = { $ne: excludeQcId };
+    }
+    const qcQuery = QCInspection.find(qcFilter).select('passedQty rejectedQty');
+    if (sessionOption.session) qcQuery.session(sessionOption.session);
+    const existingQcs = await qcQuery;
+
+    const alreadyInspected = Number(
+        existingQcs.reduce((sum, q) => sum + Number(q.passedQty || 0) + Number(q.rejectedQty || 0), 0).toFixed(3)
+    );
+    const remaining = Math.max(0, Number((totalProduced - alreadyInspected).toFixed(3)));
+
+    return {
+        totalProduced: Number(totalProduced.toFixed(3)),
+        alreadyInspected,
+        remaining,
+        finalStageName
+    };
+};
 
 /**
  * Helper function to auto-generate unique QC Certificate number per tenant & year
@@ -246,29 +327,24 @@ const createQCInspection = async (req, res) => {
                 });
             }
 
-            const totalProducedQty = workOrderDoc.completedQuantity || workOrderDoc.targetQuantity || 0;
+            const {
+                totalProduced: totalProducedQty,
+                alreadyInspected: alreadyInspectedQty,
+                remaining: remainingUninspected
+            } = await pendingQcForWorkOrder({
+                tenantId,
+                workOrder: workOrderDoc,
+                sessionOption
+            });
 
-            // Calculate cumulative tested quantity for this Work Order across previous Outbound QC inspections
-            const existingQcs = await QCInspection.find({
-                tenant: tenantId,
-                inspectionType: 'OUTBOUND',
-                workOrder: workOrderDoc._id
-            }).select('passedQty rejectedQty');
-
-            const alreadyInspectedQty = Number(existingQcs.reduce((sum, q) => sum + (q.passedQty || 0) + (q.rejectedQty || 0), 0).toFixed(3));
-            const remainingUninspected = Number((totalProducedQty - alreadyInspectedQty).toFixed(3));
-
-            if (remainingUninspected <= 0.0001) {
+            if (remainingUninspected <= 0.0001 || totalTested > (remainingUninspected + 0.0001)) {
+                if (useTransaction && session) {
+                    await session.abortTransaction();
+                    session.endSession();
+                }
                 return res.status(400).json({
                     success: false,
-                    message: `Work Order '${workOrderDoc.workOrderNumber}' has already been fully inspected (${totalProducedQty} produced, ${alreadyInspectedQty} inspected). No further QC inspections can be logged.`
-                });
-            }
-
-            if (totalTested > (remainingUninspected + 0.0001)) {
-                return res.status(400).json({
-                    success: false,
-                    message: `Cannot inspect ${totalTested} units. Only ${remainingUninspected} units remain to be inspected for Work Order '${workOrderDoc.workOrderNumber}' (Produced: ${totalProducedQty}, Already Inspected: ${alreadyInspectedQty}).`
+                    message: `Only ${remainingUninspected} bags remain for QC on ${workOrderDoc.workOrderNumber} (produced ${totalProducedQty}, inspected ${alreadyInspectedQty}).`
                 });
             }
 
@@ -534,7 +610,7 @@ const getPendingQcTargets = async (req, res) => {
             });
         });
 
-        // 2. Fetch WorkOrders for Outbound QC
+        // 2. Fetch WorkOrders for Outbound QC (completed or partly produced) using single-source pendingQcForWorkOrder
         const workOrders = await WorkOrder.find({
             tenant: tenantId,
             status: { $in: ['IN_PROGRESS', 'COMPLETED'] }
@@ -543,30 +619,19 @@ const getPendingQcTargets = async (req, res) => {
             .populate('customer', 'name')
             .sort({ createdAt: -1 });
 
-        const outboundInspections = await QCInspection.find({
-            tenant: tenantId,
-            inspectionType: 'OUTBOUND',
-            workOrder: { $exists: true, $ne: null }
-        }).select('workOrder passedQty rejectedQty');
-
-        const outboundTestedMap = {};
-        outboundInspections.forEach((qc) => {
-            const key = String(qc.workOrder);
-            const tested = (qc.passedQty || 0) + (qc.rejectedQty || 0);
-            outboundTestedMap[key] = (outboundTestedMap[key] || 0) + tested;
-        });
-
         const pendingOutbound = [];
-        workOrders.forEach((wo) => {
-            if (!wo.finishedGood) return;
-            const totalProduced = wo.completedQuantity || wo.targetQuantity || 0;
-            const alreadyInspected = outboundTestedMap[String(wo._id)] || 0;
-            const remainingQty = Math.max(0, totalProduced - alreadyInspected);
+        for (const wo of workOrders) {
+            if (!wo.finishedGood) continue;
+            const { totalProduced, alreadyInspected, remaining } = await pendingQcForWorkOrder({
+                tenantId,
+                workOrder: wo
+            });
 
-            if (remainingQty > 0) {
+            if (remaining > 0) {
                 pendingOutbound.push({
                     workOrderId: wo._id,
                     workOrderNumber: wo.workOrderNumber,
+                    status: wo.status,
                     customerName: wo.customer?.name || '-',
                     finishedGood: {
                         _id: wo.finishedGood._id || wo.finishedGood,
@@ -576,10 +641,10 @@ const getPendingQcTargets = async (req, res) => {
                     },
                     totalProduced,
                     alreadyInspected,
-                    remainingQuantity: remainingQty
+                    remainingQuantity: remaining
                 });
             }
-        });
+        }
 
         return res.status(200).json({
             success: true,
@@ -793,24 +858,24 @@ const updateQCInspection = async (req, res) => {
                 });
             }
 
-            const totalProduced = woDoc ? (woDoc.completedQuantity || woDoc.targetQuantity || 0) : (qc.receivedQty || totalTested);
-
-            // Check other QCs on this Work Order
-            const otherQcs = await QCInspection.find({
-                tenant: tenantId,
-                inspectionType: 'OUTBOUND',
-                workOrder: qc.workOrder,
-                _id: { $ne: qc._id }
-            }).select('passedQty rejectedQty');
-
-            const otherInspected = Number(otherQcs.reduce((sum, q) => sum + (q.passedQty || 0) + (q.rejectedQty || 0), 0).toFixed(3));
-            const maxInspectable = Number((totalProduced - otherInspected).toFixed(3));
+            const {
+                totalProduced,
+                alreadyInspected: otherInspected,
+                remaining: maxInspectable
+            } = woDoc
+                ? await pendingQcForWorkOrder({
+                    tenantId,
+                    workOrder: woDoc,
+                    sessionOption,
+                    excludeQcId: qc._id
+                })
+                : { totalProduced: qc.receivedQty || totalTested, alreadyInspected: 0, remaining: qc.receivedQty || totalTested };
 
             if (totalTested > (maxInspectable + 0.0001)) {
                 if (useTransaction && session) await session.abortTransaction();
                 return res.status(400).json({
                     success: false,
-                    message: `Cannot inspect ${totalTested} units. Maximum remaining inspectable quantity for Work Order '${woDoc?.workOrderNumber || ''}' is ${maxInspectable} (Produced: ${totalProduced}, Inspected by other QCs: ${otherInspected}).`
+                    message: `Only ${maxInspectable} bags remain for QC on ${woDoc?.workOrderNumber || ''} (produced ${totalProduced}, inspected by other QCs ${otherInspected}).`
                 });
             }
 
@@ -912,6 +977,7 @@ const updateQCInspection = async (req, res) => {
 };
 
 module.exports = {
+    pendingQcForWorkOrder,
     createQCInspection,
     updateQCInspection,
     getQCInspections,
