@@ -2,8 +2,8 @@ import { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
     ResponsiveContainer,
-    AreaChart,
-    Area,
+    BarChart,
+    Bar,
     CartesianGrid,
     XAxis,
     YAxis,
@@ -238,6 +238,7 @@ export default function DashboardPage() {
         rejectedBagsInRange: 0,
         awaitingQcBags: 0
     });
+    const [weeklyQcPassedSeries, setWeeklyQcPassedSeries] = useState([]);
 
     // Fetch datasets on mount depending on user role
     useEffect(() => {
@@ -380,6 +381,7 @@ export default function DashboardPage() {
                     rejectedBagsInRange: Number(d.rejectedBagsInRange || 0),
                     awaitingQcBags: Number(d.awaitingQcBags || 0)
                 });
+                setWeeklyQcPassedSeries(Array.isArray(d.weeklyQcPassedSeries) ? d.weeklyQcPassedSeries : []);
             })
             .catch(() => {});
         return () => {
@@ -493,38 +495,28 @@ export default function DashboardPage() {
         return totalDue;
     }, [invoices]);
 
-    // 6. Weekly Production Chart Data (Last 7 Days)
-    const weeklyChartData = useMemo(() => {
-        const days = [];
-        const today = new Date();
+    // 6. Weekly Production Chart Data (Last 7 IST Days, Outbound QC Passed into FG)
+    const { weeklyChartData, weeklyQcPassedTotal } = useMemo(() => {
+        const formatDayDdMm = (ymd) => {
+            if (!ymd) return '';
+            const parts = String(ymd).split('-').map(Number);
+            if (parts.length !== 3 || parts.some(isNaN)) return String(ymd);
+            const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+            const weekday = dt.toLocaleDateString('en-GB', { weekday: 'short', timeZone: 'UTC' });
+            const dd = String(parts[2]).padStart(2, '0');
+            const mm = String(parts[1]).padStart(2, '0');
+            return `${weekday} ${dd}/${mm}`;
+        };
 
-        for (let i = 6; i >= 0; i--) {
-            const d = new Date(today);
-            d.setDate(today.getDate() - i);
-            const isoDate = d.toISOString().split('T')[0];
-            const dayLabel = d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'numeric' });
-
-            let dailyBags = 0;
-            workOrders.forEach((wo) => {
-                if (Array.isArray(wo.stages)) {
-                    wo.stages.forEach((stg) => {
-                        if (stg.completedAt) {
-                            const dateStr = new Date(stg.completedAt).toISOString().split('T')[0];
-                            if (dateStr === isoDate) {
-                                dailyBags += Number(stg.goodOutputQty || 0);
-                            }
-                        }
-                    });
-                }
-            });
-
-            days.push({
-                date: dayLabel,
-                bags: dailyBags
-            });
-        }
-        return days;
-    }, [workOrders]);
+        const rows = (Array.isArray(weeklyQcPassedSeries) ? weeklyQcPassedSeries : []).map((item) => ({
+            date: formatDayDdMm(item.date),
+            rawDate: item.date,
+            qcPassedBags: Number(item.qcPassedBags || 0),
+            rejectedBags: Number(item.rejectedBags || 0)
+        }));
+        const total = rows.reduce((sum, r) => sum + r.qcPassedBags, 0);
+        return { weeklyChartData: rows, weeklyQcPassedTotal: total };
+    }, [weeklyQcPassedSeries]);
 
     // 7. Revenue by Key Customer Donut Chart Data
     const customerDonutData = useMemo(() => {
@@ -1072,39 +1064,53 @@ export default function DashboardPage() {
             {/* 4 & 5. CHARTS ROW */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 <div className="lg:col-span-2 bg-card-bg border border-border p-5 rounded-xl shadow-xs space-y-4 font-sans">
-                    <div className="flex items-center justify-between border-b border-border/60 pb-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-3">
                         <div>
                             <h3 className="text-xs font-black text-text-main uppercase tracking-wider">
-                                WEEKLY PRODUCTION TREND (ACTUAL BAGS PRODUCED)
+                                WEEKLY PRODUCTION TREND (QC PASSED INTO FG)
                             </h3>
                             <p className="text-xs text-text-muted mt-0.5">
-                                Computed daily good output quantity across all work order plant stages
+                                Daily bags that passed outbound QC and entered Finished Goods
                             </p>
                         </div>
-                        <span className="text-[10px] font-mono text-text-muted">
-                            Target: Derived Capacity
-                        </span>
+                        <div className="flex items-center gap-3 text-[10px] font-mono text-text-muted">
+                            <span className="font-bold text-text-main">
+                                Last 7 days: {weeklyQcPassedTotal.toLocaleString('en-IN')} Bags
+                            </span>
+                            <span>Target: Derived Capacity</span>
+                        </div>
                     </div>
 
                     <div className="w-full h-72 pt-2">
-                        <ResponsiveContainer width="100%" height="100%">
-                            <AreaChart data={weeklyChartData} margin={{ top: 10, right: 30, left: 10, bottom: 0 }}>
-                                <defs>
-                                    <linearGradient id="colorBags" x1="0" y1="0" x2="0" y2="1">
-                                        <stop offset="5%" stopColor="#F59E0B" stopOpacity={0.4} />
-                                        <stop offset="95%" stopColor="#F59E0B" stopOpacity={0.0} />
-                                    </linearGradient>
-                                </defs>
-                                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-                                <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} />
-                                <YAxis tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} />
-                                <Tooltip
-                                    contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', color: '#fff', fontSize: '12px' }}
-                                    formatter={(value) => [`${Number(value).toLocaleString()} Bags`, 'Actual Bags Produced']}
-                                />
-                                <Area type="monotone" dataKey="bags" stroke="#F59E0B" strokeWidth={3} fillOpacity={1} fill="url(#colorBags)" />
-                            </AreaChart>
-                        </ResponsiveContainer>
+                        {weeklyQcPassedTotal === 0 ? (
+                            <div className="w-full h-full flex items-center justify-center text-xs font-medium text-text-muted">
+                                No QC-passed output in the last 7 days
+                            </div>
+                        ) : (
+                            <ResponsiveContainer width="100%" height="100%">
+                                <BarChart data={weeklyChartData} margin={{ top: 10, right: 30, left: 10, bottom: 0 }}>
+                                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                                    <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} />
+                                    <YAxis domain={[0, 'auto']} allowDecimals={false} tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} />
+                                    <Tooltip
+                                        content={({ active, payload }) => {
+                                            if (!active || !payload || !payload.length) return null;
+                                            const row = payload[0]?.payload || {};
+                                            return (
+                                                <div className="rounded-md px-3 py-2 text-xs shadow-md border border-slate-700 bg-slate-900 text-white space-y-0.5">
+                                                    <div className="font-bold text-amber-400">{row.date}</div>
+                                                    <div>QC Passed: {Number(row.qcPassedBags || 0).toLocaleString('en-IN')} Bags</div>
+                                                    {Number(row.rejectedBags || 0) > 0 && (
+                                                        <div className="text-rose-300">Rejected: {Number(row.rejectedBags || 0).toLocaleString('en-IN')} Bags</div>
+                                                    )}
+                                                </div>
+                                            );
+                                        }}
+                                    />
+                                    <Bar dataKey="qcPassedBags" fill="#F59E0B" radius={[4, 4, 0, 0]} maxBarSize={44} />
+                                </BarChart>
+                            </ResponsiveContainer>
+                        )}
                     </div>
                 </div>
 

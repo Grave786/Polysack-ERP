@@ -466,10 +466,108 @@ const getProducedBagsFinalStageInRange = async ({ tenantId, from, to }) => {
     return Math.round(totalProduced);
 };
 
+/**
+ * Last N IST calendar days ending today, zero-filled:
+ * [{ date: 'YYYY-MM-DD', qcPassedBags, rejectedBags }]
+ * Uses the exact same OUTBOUND QC rules and convertCertQtyToBags helper as qcPassedBagsInRange.
+ */
+const qcPassedBagsDailySeries = async ({ tenantId, days = 7 }) => {
+    const numDays = Math.max(1, Number(days) || 7);
+    const todayYmd = toIstYmd(new Date());
+    const [y, m, d] = todayYmd.split('-').map(Number);
+    const endUtc = new Date(Date.UTC(y, m - 1, d));
+    const dayKeys = [];
+    for (let i = numDays - 1; i >= 0; i--) {
+        const dt = new Date(endUtc.getTime() - i * 86400000);
+        const yy = dt.getUTCFullYear();
+        const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+        const dd = String(dt.getUTCDate()).padStart(2, '0');
+        dayKeys.push(`${yy}-${mm}-${dd}`);
+    }
+
+    const emptySeries = dayKeys.map((date) => ({
+        date,
+        qcPassedBags: 0,
+        rejectedBags: 0
+    }));
+
+    if (!tenantId) return emptySeries;
+
+    const tenantObjId = new mongoose.Types.ObjectId(tenantId);
+    const { rangeStart, rangeEnd } = resolveIstRange(dayKeys[0], dayKeys[dayKeys.length - 1]);
+
+    const agg = await QCInspection.aggregate([
+        {
+            $addFields: {
+                effectiveCertDate: { $ifNull: ['$inspectionDate', '$createdAt'] }
+            }
+        },
+        {
+            $match: {
+                tenant: tenantObjId,
+                inspectionType: 'OUTBOUND',
+                qcStatus: { $nin: ['VOIDED', 'SUPERSEDED'] },
+                isVoided: { $ne: true },
+                status: { $nin: ['VOIDED', 'SUPERSEDED'] },
+                effectiveCertDate: { $gte: rangeStart, $lte: rangeEnd }
+            }
+        },
+        {
+            $group: {
+                _id: {
+                    day: {
+                        $dateToString: {
+                            format: '%Y-%m-%d',
+                            date: '$effectiveCertDate',
+                            timezone: 'Asia/Kolkata'
+                        }
+                    },
+                    finishedGood: '$finishedGood',
+                    unit: { $ifNull: ['$unit', ''] }
+                },
+                passedRaw: { $sum: { $ifNull: ['$passedQty', 0] } },
+                rejectedRaw: { $sum: { $ifNull: ['$rejectedQty', 0] } }
+            }
+        }
+    ]);
+
+    if (agg.length === 0) return emptySeries;
+
+    const fgIds = Array.from(new Set(agg.map((r) => r._id?.finishedGood).filter(Boolean)));
+    const fgDocs = fgIds.length > 0
+        ? await FinishedGood.find({ _id: { $in: fgIds }, tenant: tenantObjId })
+            .select('name code uom bagWeightGms tareWeightGram weightPerBagGrams avgBagWeightGms fabricGSM gsm fabricGsm dimensions dimensionUnit linerWeightGms laminationWeightGms laminationGSM')
+            .populate('uom', 'name symbol abbreviation')
+            .lean()
+        : [];
+    const fgMap = new Map(fgDocs.map((fg) => [String(fg._id), fg]));
+
+    const byDay = new Map(emptySeries.map((item) => [item.date, { ...item }]));
+    for (const row of agg) {
+        const dayStr = row._id?.day;
+        const entry = byDay.get(dayStr);
+        if (!entry) continue;
+        const fgDoc = row._id?.finishedGood ? fgMap.get(String(row._id.finishedGood)) : null;
+        const certUnit = row._id?.unit || '';
+        entry.qcPassedBags += convertCertQtyToBags(row.passedRaw, certUnit, fgDoc);
+        entry.rejectedBags += convertCertQtyToBags(row.rejectedRaw, certUnit, fgDoc);
+    }
+
+    return dayKeys.map((k) => {
+        const e = byDay.get(k);
+        return {
+            date: k,
+            qcPassedBags: Math.round(e.qcPassedBags),
+            rejectedBags: Math.round(e.rejectedBags)
+        };
+    });
+};
+
 module.exports = {
     pendingQcForWorkOrder,
     getTotalAwaitingQcBags,
     qcPassedBagsInRange,
+    qcPassedBagsDailySeries,
     getProducedBagsFinalStageInRange,
     resolveIstRange
 };

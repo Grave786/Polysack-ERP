@@ -13,6 +13,7 @@ const GRN = require('../models/grn.model');
 const { getPendingProductionLinesCore } = require('../services/soProduction.service');
 const {
     qcPassedBagsInRange,
+    qcPassedBagsDailySeries,
     getProducedBagsFinalStageInRange,
     getTotalAwaitingQcBags,
     resolveIstRange
@@ -129,7 +130,8 @@ const getDashboardSummary = async (req, res) => {
             // Outbound QC Passed Production & Breakdown
             qcProdSummary,
             producedBagsInRange,
-            awaitingQcBags
+            awaitingQcBags,
+            weeklyQcPassedSeries
         ] = await Promise.all([
             // SO Counts
             SalesOrder.countDocuments({ tenant: tenantObjectId, isActive: true, createdAt: { $gte: effectiveSOStart, $lte: effectiveSOEnd } }),
@@ -192,7 +194,8 @@ const getDashboardSummary = async (req, res) => {
                 from: from || startDate || date || effectiveProdStart,
                 to: to || endDate || date || from || startDate || effectiveProdEnd
             }),
-            getTotalAwaitingQcBags(tenantId)
+            getTotalAwaitingQcBags(tenantId),
+            qcPassedBagsDailySeries({ tenantId, days: 7 })
         ]);
 
         // Process KPI Calculations
@@ -259,6 +262,7 @@ const getDashboardSummary = async (req, res) => {
                 producedBagsInRange: producedBagsInRange || 0,
                 rejectedBagsInRange: qcProdSummary?.totalRejectedBags || 0,
                 awaitingQcBags: awaitingQcBags || 0,
+                weeklyQcPassedSeries: weeklyQcPassedSeries || [],
                 totalSalesOrders: {
                     value: salesOrdersCount,
                     unit: 'orders',
