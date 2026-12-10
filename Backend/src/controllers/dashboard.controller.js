@@ -11,6 +11,12 @@ const Customer = require('../models/customer.model');
 const Supplier = require('../models/supplier.model');
 const GRN = require('../models/grn.model');
 const { getPendingProductionLinesCore } = require('../services/soProduction.service');
+const {
+    qcPassedBagsInRange,
+    getProducedBagsFinalStageInRange,
+    getTotalAwaitingQcBags,
+    resolveIstRange
+} = require('../services/qcMetrics.service');
 
 /**
  * Helper to calculate percentage change vs previous period
@@ -48,21 +54,15 @@ const getDashboardSummary = async (req, res) => {
         let queryEnd = null;
 
         if (date) {
-            queryStart = new Date(date);
-            queryStart.setHours(0, 0, 0, 0);
-            queryEnd = new Date(date);
-            queryEnd.setHours(23, 59, 59, 999);
+            const r = resolveIstRange(date, date);
+            queryStart = r.rangeStart;
+            queryEnd = r.rangeEnd;
         } else if (from || to || startDate || endDate) {
             const s = from || startDate;
             const e = to || endDate || s;
-            if (s) {
-                queryStart = new Date(s);
-                queryStart.setHours(0, 0, 0, 0);
-            }
-            if (e) {
-                queryEnd = new Date(e);
-                queryEnd.setHours(23, 59, 59, 999);
-            }
+            const r = resolveIstRange(s, e);
+            if (s) queryStart = r.rangeStart;
+            if (e) queryEnd = r.rangeEnd;
         }
 
         // 1. Date Windows: Today
@@ -124,7 +124,12 @@ const getDashboardSummary = async (req, res) => {
             presentLogsThisMonth,
 
             // KPI 9: Receivables
-            receivablesResult
+            receivablesResult,
+
+            // Outbound QC Passed Production & Breakdown
+            qcProdSummary,
+            producedBagsInRange,
+            awaitingQcBags
         ] = await Promise.all([
             // SO Counts
             SalesOrder.countDocuments({ tenant: tenantObjectId, isActive: true, createdAt: { $gte: effectiveSOStart, $lte: effectiveSOEnd } }),
@@ -175,7 +180,19 @@ const getDashboardSummary = async (req, res) => {
             Invoice.aggregate([
                 { $match: { tenant: tenantObjectId, isActive: true, paymentStatus: { $ne: 'PAID' } } },
                 { $group: { _id: null, totalDue: { $sum: "$dueAmount" } } }
-            ])
+            ]),
+
+            qcPassedBagsInRange({
+                tenantId,
+                from: from || startDate || date || effectiveProdStart,
+                to: to || endDate || date || from || startDate || effectiveProdEnd
+            }),
+            getProducedBagsFinalStageInRange({
+                tenantId,
+                from: from || startDate || date || effectiveProdStart,
+                to: to || endDate || date || from || startDate || effectiveProdEnd
+            }),
+            getTotalAwaitingQcBags(tenantId)
         ]);
 
         // Process KPI Calculations
@@ -236,7 +253,12 @@ const getDashboardSummary = async (req, res) => {
 
         return res.status(200).json({
             success: true,
+            message: 'Executive dashboard summary retrieved successfully.',
             data: {
+                productionQcPassedBags: qcProdSummary?.totalPassedBags || 0,
+                producedBagsInRange: producedBagsInRange || 0,
+                rejectedBagsInRange: qcProdSummary?.totalRejectedBags || 0,
+                awaitingQcBags: awaitingQcBags || 0,
                 totalSalesOrders: {
                     value: salesOrdersCount,
                     unit: 'orders',

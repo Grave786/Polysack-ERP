@@ -4,88 +4,8 @@ const WorkOrder = require('../models/workOrder.model');
 const FinishedGood = require('../models/finishedGood.model');
 const RawMaterial = require('../models/rawMaterial.model');
 const GRN = require('../models/grn.model');
-const ProductionLog = require('../models/productionLog.model');
 const { executeStockTransactionCore } = require('./stockTransaction.controller');
-
-/**
- * SINGLE SOURCE OF TRUTH:
- * Compute pending QC quantities for a single Work Order:
- * - totalProduced: sum of ProductionLog quantities for the WO's final NON-SKIPPED stage
- *   (falling back to legacy stage/WO completedQuantity only when no logs exist for that stage)
- * - alreadyInspected: sum of passedQty + rejectedQty across non-voided OUTBOUND QC certificates
- * - remaining: Math.max(0, totalProduced - alreadyInspected)
- */
-const pendingQcForWorkOrder = async ({ tenantId, workOrder, sessionOption = {}, excludeQcId = null }) => {
-    if (!tenantId || !workOrder) {
-        return { totalProduced: 0, alreadyInspected: 0, remaining: 0, finalStageName: '' };
-    }
-    const tenantObjId = new mongoose.Types.ObjectId(tenantId);
-    const woObjId = new mongoose.Types.ObjectId(workOrder._id || workOrder);
-
-    const stages = Array.isArray(workOrder.stages) ? workOrder.stages : [];
-    const nonSkippedStages = stages.filter((s) => s.status !== 'SKIPPED');
-    const finalStage = nonSkippedStages.length > 0 ? nonSkippedStages[nonSkippedStages.length - 1] : null;
-    const finalStageName = finalStage?.stageName || '';
-
-    let totalProduced = 0;
-    if (finalStageName) {
-        const aggPipeline = [
-            {
-                $match: {
-                    tenant: tenantObjId,
-                    workOrder: woObjId,
-                    $or: [
-                        { stage: finalStageName },
-                        { stageName: finalStageName }
-                    ]
-                }
-            },
-            {
-                $group: {
-                    _id: null,
-                    total: { $sum: '$quantity' },
-                    count: { $sum: 1 }
-                }
-            }
-        ];
-        let aggQuery = ProductionLog.aggregate(aggPipeline);
-        if (sessionOption.session) aggQuery = aggQuery.session(sessionOption.session);
-        const aggResult = await aggQuery;
-        if (aggResult.length > 0 && Number(aggResult[0].count || 0) > 0) {
-            totalProduced = Number(aggResult[0].total || 0);
-        } else {
-            totalProduced = Number(finalStage?.goodOutputQty || finalStage?.completedQuantity || workOrder.completedQuantity || 0);
-        }
-    } else {
-        totalProduced = Number(workOrder.completedQuantity || 0);
-    }
-
-    const qcFilter = {
-        tenant: tenantObjId,
-        inspectionType: 'OUTBOUND',
-        workOrder: woObjId,
-        qcStatus: { $ne: 'VOIDED' },
-        isVoided: { $ne: true }
-    };
-    if (excludeQcId) {
-        qcFilter._id = { $ne: excludeQcId };
-    }
-    const qcQuery = QCInspection.find(qcFilter).select('passedQty rejectedQty');
-    if (sessionOption.session) qcQuery.session(sessionOption.session);
-    const existingQcs = await qcQuery;
-
-    const alreadyInspected = Number(
-        existingQcs.reduce((sum, q) => sum + Number(q.passedQty || 0) + Number(q.rejectedQty || 0), 0).toFixed(3)
-    );
-    const remaining = Math.max(0, Number((totalProduced - alreadyInspected).toFixed(3)));
-
-    return {
-        totalProduced: Number(totalProduced.toFixed(3)),
-        alreadyInspected,
-        remaining,
-        finalStageName
-    };
-};
+const { pendingQcForWorkOrder } = require('../services/qcMetrics.service');
 
 /**
  * Helper function to auto-generate unique QC Certificate number per tenant & year

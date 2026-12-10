@@ -33,7 +33,8 @@ import {
     Sunset,
     Moon,
     Clock,
-    Calendar
+    Calendar,
+    Info
 } from 'lucide-react';
 import { useAuthStore } from '../store/authStore';
 import axiosInstance from '../api/axiosInstance';
@@ -231,6 +232,12 @@ export default function DashboardPage() {
     const [machines, setMachines] = useState([]);
     const [payablesSummary, setPayablesSummary] = useState(null);
     const [pendingForProduction, setPendingForProduction] = useState({ linesCount: 0, totalQty: 0, overdueCount: 0 });
+    const [productionQcSummary, setProductionQcSummary] = useState({
+        productionQcPassedBags: 0,
+        producedBagsInRange: 0,
+        rejectedBagsInRange: 0,
+        awaitingQcBags: 0
+    });
 
     // Fetch datasets on mount depending on user role
     useEffect(() => {
@@ -270,8 +277,17 @@ export default function DashboardPage() {
                     if (fgRes.data?.success && Array.isArray(fgRes.data.data)) setFinishedGoods(fgRes.data.data);
                     if (mchRes.data?.success && Array.isArray(mchRes.data.data)) setMachines(mchRes.data.data);
                     if (payRes.data?.success && payRes.data.data) setPayablesSummary(payRes.data.data);
-                    if (sumRes.data?.success && sumRes.data?.data?.pendingForProduction) {
-                        setPendingForProduction(sumRes.data.data.pendingForProduction);
+                    if (sumRes.data?.success && sumRes.data?.data) {
+                        const d = sumRes.data.data;
+                        if (d.pendingForProduction) {
+                            setPendingForProduction(d.pendingForProduction);
+                        }
+                        setProductionQcSummary({
+                            productionQcPassedBags: Number(d.productionQcPassedBags || 0),
+                            producedBagsInRange: Number(d.producedBagsInRange || 0),
+                            rejectedBagsInRange: Number(d.rejectedBagsInRange || 0),
+                            awaitingQcBags: Number(d.awaitingQcBags || 0)
+                        });
                     }
                 })
                 .catch((err) => {
@@ -359,6 +375,30 @@ export default function DashboardPage() {
             displayLabel: isSingle ? formatDate(fStr) : `${formatDate(fStr)} - ${formatDate(tStr)}`
         };
     }, [dateFilterMode, customFrom, customTo]);
+
+    useEffect(() => {
+        if (isSuperAdmin) return;
+        let cancelled = false;
+        axiosInstance
+            .get(`/dashboard/summary?startDate=${encodeURIComponent(activeDateRange.startDate)}&endDate=${encodeURIComponent(activeDateRange.endDate)}`)
+            .then((res) => {
+                if (cancelled || !res.data?.success || !res.data?.data) return;
+                const d = res.data.data;
+                if (d.pendingForProduction) {
+                    setPendingForProduction(d.pendingForProduction);
+                }
+                setProductionQcSummary({
+                    productionQcPassedBags: Number(d.productionQcPassedBags || 0),
+                    producedBagsInRange: Number(d.producedBagsInRange || 0),
+                    rejectedBagsInRange: Number(d.rejectedBagsInRange || 0),
+                    awaitingQcBags: Number(d.awaitingQcBags || 0)
+                });
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+        };
+    }, [isSuperAdmin, activeDateRange.startDate, activeDateRange.endDate]);
 
     // 1. Total Sales Orders & Active Production Count
     const totalSOCount = salesOrders.length;
@@ -854,21 +894,50 @@ export default function DashboardPage() {
                 </div>
 
                 <div
-                    onClick={() => navigate('/production')}
+                    onClick={() => navigate('/quality?tab=outbound-qc')}
                     className="bg-card-bg border border-border hover:border-primary/60 hover:-translate-y-0.5 hover:shadow-md transition-all duration-200 cursor-pointer p-4.5 rounded-xl shadow-2xs space-y-2"
                 >
                     <div className="flex items-center justify-between text-text-muted">
-                        <span className="text-[11px] font-bold uppercase tracking-wider">{activeDateRange.productionLabel}</span>
+                        <span className="text-[11px] font-bold uppercase tracking-wider inline-flex items-center gap-1">
+                            <span>{activeDateRange.productionLabel}</span>
+                            <span
+                                title="Counts only bags that passed QC and entered Finished Goods stock."
+                                onClick={(e) => e.stopPropagation()}
+                                className="inline-flex items-center text-text-muted/80 hover:text-text-main cursor-help"
+                            >
+                                <Info size={12} />
+                            </span>
+                        </span>
                         <Factory size={18} className="text-emerald-500" />
                     </div>
                     <div className="text-2xl font-black text-emerald-700 font-mono">
-                        <AnimatedNumber value={filteredProductionBags} suffix=" Bags" />
+                        {productionQcSummary.productionQcPassedBags === 0
+                            && productionQcSummary.producedBagsInRange === 0
+                            && productionQcSummary.awaitingQcBags === 0
+                            && productionQcSummary.rejectedBagsInRange === 0 ? (
+                            <span>0 Bags</span>
+                        ) : (
+                            <AnimatedNumber value={productionQcSummary.productionQcPassedBags} suffix=" Bags" />
+                        )}
                     </div>
                     <div className="text-[11px] text-text-muted font-medium">
-                        Across {filteredDistinctMachinesCount > 0 ? filteredDistinctMachinesCount : machines.length} machine plants
+                        QC passed into FG
                     </div>
-                    <div className="text-[10px] text-text-muted font-mono pt-1 border-t border-border/40">
-                        {dateFilterMode === 'today' ? "Today's output across stages" : `Output for ${activeDateRange.displayLabel}`}
+                    <div className="text-[10px] text-text-muted font-mono pt-1 border-t border-border/40 space-y-0.5">
+                        <div>Output for {activeDateRange.displayLabel}</div>
+                        <div className="text-[10px] text-text-muted/90">
+                            Produced <span className="font-bold text-text-main">{Number(productionQcSummary.producedBagsInRange || 0).toLocaleString('en-IN')}</span>
+                            {' - '}
+                            <span
+                                title="Current pending QC quantity across all Work Orders (not limited by the selected date range)."
+                                onClick={(e) => e.stopPropagation()}
+                                className="cursor-help underline decoration-dotted decoration-border"
+                            >
+                                Awaiting QC <span className="font-bold text-amber-700">{Number(productionQcSummary.awaitingQcBags || 0).toLocaleString('en-IN')}</span>
+                            </span>
+                            {' - '}
+                            Rejected <span className="font-bold text-rose-700">{Number(productionQcSummary.rejectedBagsInRange || 0).toLocaleString('en-IN')}</span>
+                        </div>
                     </div>
                 </div>
 
