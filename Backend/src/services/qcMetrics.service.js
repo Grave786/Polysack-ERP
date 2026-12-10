@@ -50,15 +50,13 @@ const resolveIstRange = (from, to) => {
 };
 
 /**
- * Convert a FinishedGood quantity in its UOM to Bags using the shared weight-per-bag helper.
+ * Convert a QC certificate quantity to Bags ONLY when the certificate's own unit
+ * is explicitly stored in weight units (Kg / g); otherwise it is already in Bags.
  */
-const convertFgQtyToBags = (qty, fgDoc) => {
+const convertCertQtyToBags = (qty, certUnit, fgDoc) => {
     const n = Number(qty || 0);
     if (!Number.isFinite(n) || n === 0) return 0;
-    const rawUom = (fgDoc?.uom && typeof fgDoc.uom === 'object')
-        ? (fgDoc.uom.symbol || fgDoc.uom.abbreviation || fgDoc.uom.name)
-        : fgDoc?.uom;
-    const u = String(rawUom || 'bag').trim().toLowerCase();
+    const u = String(certUnit || '').trim().toLowerCase();
 
     if (['kg', 'kgs', 'kilogram', 'kilograms', 'kilo'].includes(u)) {
         const spec = resolveBagWeightSpec(fgDoc);
@@ -264,37 +262,61 @@ const qcPassedBagsInRange = async ({ tenantId, from, to }) => {
     const tenantObjId = new mongoose.Types.ObjectId(tenantId);
     const { rangeStart, rangeEnd } = resolveIstRange(from, to);
 
-    const qcAgg = await QCInspection.aggregate([
-        {
-            $addFields: {
-                effectiveCertDate: { $ifNull: ['$inspectionDate', '$createdAt'] }
+    const qcFilter = {
+        tenant: tenantObjId,
+        inspectionType: 'OUTBOUND',
+        qcStatus: { $nin: ['VOIDED', 'SUPERSEDED'] },
+        isVoided: { $ne: true },
+        status: { $nin: ['VOIDED', 'SUPERSEDED'] }
+    };
+
+    const [qcAgg, allTimeAgg] = await Promise.all([
+        QCInspection.aggregate([
+            {
+                $addFields: {
+                    effectiveCertDate: { $ifNull: ['$inspectionDate', '$createdAt'] }
+                }
+            },
+            {
+                $match: {
+                    ...qcFilter,
+                    effectiveCertDate: { $gte: rangeStart, $lte: rangeEnd }
+                }
+            },
+            {
+                $group: {
+                    _id: {
+                        finishedGood: '$finishedGood',
+                        unit: { $ifNull: ['$unit', ''] }
+                    },
+                    passedRaw: { $sum: { $ifNull: ['$passedQty', 0] } },
+                    rejectedRaw: { $sum: { $ifNull: ['$rejectedQty', 0] } },
+                    certNumbers: { $addToSet: '$qcCertificateNumber' }
+                }
             }
-        },
-        {
-            $match: {
-                tenant: tenantObjId,
-                inspectionType: 'OUTBOUND',
-                qcStatus: { $nin: ['VOIDED', 'SUPERSEDED'] },
-                isVoided: { $ne: true },
-                status: { $nin: ['VOIDED', 'SUPERSEDED'] },
-                effectiveCertDate: { $gte: rangeStart, $lte: rangeEnd }
+        ]),
+        QCInspection.aggregate([
+            { $match: qcFilter },
+            {
+                $group: {
+                    _id: {
+                        finishedGood: '$finishedGood',
+                        unit: { $ifNull: ['$unit', ''] }
+                    },
+                    passedRaw: { $sum: { $ifNull: ['$passedQty', 0] } }
+                }
             }
-        },
-        {
-            $group: {
-                _id: '$finishedGood',
-                passedRaw: { $sum: { $ifNull: ['$passedQty', 0] } },
-                rejectedRaw: { $sum: { $ifNull: ['$rejectedQty', 0] } },
-                certNumbers: { $addToSet: '$qcCertificateNumber' }
-            }
-        }
+        ])
     ]);
 
     if (qcAgg.length === 0) {
         return { totalPassedBags: 0, totalRejectedBags: 0, byFinishedGood: [], rangeStart, rangeEnd };
     }
 
-    const fgIds = qcAgg.map((r) => r._id).filter(Boolean);
+    const fgIds = Array.from(new Set([
+        ...qcAgg.map((r) => r._id?.finishedGood),
+        ...allTimeAgg.map((r) => r._id?.finishedGood)
+    ].filter(Boolean)));
     const fgDocs = fgIds.length > 0
         ? await FinishedGood.find({ _id: { $in: fgIds }, tenant: tenantObjId })
             .select('name code uom bagWeightGms tareWeightGram weightPerBagGrams avgBagWeightGms fabricGSM gsm fabricGsm dimensions dimensionUnit linerWeightGms laminationWeightGms laminationGSM')
@@ -306,12 +328,14 @@ const qcPassedBagsInRange = async ({ tenantId, from, to }) => {
     let totalPassedBags = 0;
     let totalRejectedBags = 0;
     const allCertNumbers = [];
-    const byFinishedGood = [];
+    const byFgMap = new Map();
 
     for (const row of qcAgg) {
-        const fgDoc = row._id ? fgMap.get(String(row._id)) : null;
-        const passedBags = convertFgQtyToBags(row.passedRaw, fgDoc);
-        const rejectedBags = convertFgQtyToBags(row.rejectedRaw, fgDoc);
+        const fgId = row._id?.finishedGood;
+        const certUnit = row._id?.unit || '';
+        const fgDoc = fgId ? fgMap.get(String(fgId)) : null;
+        const passedBags = convertCertQtyToBags(row.passedRaw, certUnit, fgDoc);
+        const rejectedBags = convertCertQtyToBags(row.rejectedRaw, certUnit, fgDoc);
         totalPassedBags += passedBags;
         totalRejectedBags += rejectedBags;
         if (Array.isArray(row.certNumbers)) {
@@ -319,11 +343,26 @@ const qcPassedBagsInRange = async ({ tenantId, from, to }) => {
                 if (c) allCertNumbers.push(c);
             });
         }
-        byFinishedGood.push({
-            finishedGoodId: row._id,
-            passedBags,
-            rejectedBags
-        });
+        const fgKey = String(fgId || '');
+        const prev = byFgMap.get(fgKey) || { finishedGoodId: fgId, passedBags: 0, rejectedBags: 0 };
+        prev.passedBags += passedBags;
+        prev.rejectedBags += rejectedBags;
+        byFgMap.set(fgKey, prev);
+    }
+    const byFinishedGood = Array.from(byFgMap.values());
+
+    // Safety net: warn on server if range headline exceeds total passed across all outbound certificates of the tenant
+    let allTimePassedBags = 0;
+    for (const row of allTimeAgg) {
+        const fgId = row._id?.finishedGood;
+        const certUnit = row._id?.unit || '';
+        const fgDoc = fgId ? fgMap.get(String(fgId)) : null;
+        allTimePassedBags += convertCertQtyToBags(row.passedRaw, certUnit, fgDoc);
+    }
+    if (totalPassedBags > allTimePassedBags + 0.01) {
+        console.warn(
+            `[QC Safety Net Warning] Tenant ${tenantId}: range passed bags (${totalPassedBags}) exceeds all-time outbound QC passed bags (${allTimePassedBags}).`
+        );
     }
 
     // Server-side cross-check against linked QC_PASSED StockTransactions
@@ -347,8 +386,7 @@ const qcPassedBagsInRange = async ({ tenantId, from, to }) => {
             ]);
             let totalTxnBags = 0;
             for (const t of txnAgg) {
-                const fgDoc = t._id ? fgMap.get(String(t._id)) : null;
-                totalTxnBags += convertFgQtyToBags(t.totalQty, fgDoc);
+                totalTxnBags += Number(t.totalQty || 0);
             }
             if (Math.abs(totalPassedBags - totalTxnBags) > 0.01) {
                 console.warn(

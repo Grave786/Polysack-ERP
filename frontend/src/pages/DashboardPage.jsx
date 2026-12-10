@@ -266,10 +266,9 @@ export default function DashboardPage() {
                 axiosInstance.get('/raw-materials?limit=200'),
                 axiosInstance.get('/finished-goods?limit=200'),
                 axiosInstance.get('/machines?isActive=true&limit=200'),
-                axiosInstance.get('/purchase-orders/payables-summary').catch(() => ({ data: { success: false } })),
-                axiosInstance.get('/dashboard/summary').catch(() => ({ data: { success: false } }))
+                axiosInstance.get('/purchase-orders/payables-summary').catch(() => ({ data: { success: false } }))
             ])
-                .then(([soRes, woRes, invRes, rmRes, fgRes, mchRes, payRes, sumRes]) => {
+                .then(([soRes, woRes, invRes, rmRes, fgRes, mchRes, payRes]) => {
                     if (soRes.data?.success && Array.isArray(soRes.data.data)) setSalesOrders(soRes.data.data);
                     if (woRes.data?.success && Array.isArray(woRes.data.data)) setWorkOrders(woRes.data.data);
                     if (invRes.data?.success && Array.isArray(invRes.data.data)) setInvoices(invRes.data.data);
@@ -277,18 +276,6 @@ export default function DashboardPage() {
                     if (fgRes.data?.success && Array.isArray(fgRes.data.data)) setFinishedGoods(fgRes.data.data);
                     if (mchRes.data?.success && Array.isArray(mchRes.data.data)) setMachines(mchRes.data.data);
                     if (payRes.data?.success && payRes.data.data) setPayablesSummary(payRes.data.data);
-                    if (sumRes.data?.success && sumRes.data?.data) {
-                        const d = sumRes.data.data;
-                        if (d.pendingForProduction) {
-                            setPendingForProduction(d.pendingForProduction);
-                        }
-                        setProductionQcSummary({
-                            productionQcPassedBags: Number(d.productionQcPassedBags || 0),
-                            producedBagsInRange: Number(d.producedBagsInRange || 0),
-                            rejectedBagsInRange: Number(d.rejectedBagsInRange || 0),
-                            awaitingQcBags: Number(d.awaitingQcBags || 0)
-                        });
-                    }
                 })
                 .catch((err) => {
                     console.error('Error loading dashboard analytics data:', err);
@@ -911,13 +898,10 @@ export default function DashboardPage() {
                         <Factory size={18} className="text-emerald-500" />
                     </div>
                     <div className="text-2xl font-black text-emerald-700 font-mono">
-                        {productionQcSummary.productionQcPassedBags === 0
-                            && productionQcSummary.producedBagsInRange === 0
-                            && productionQcSummary.awaitingQcBags === 0
-                            && productionQcSummary.rejectedBagsInRange === 0 ? (
+                        {Number(productionQcSummary.productionQcPassedBags || 0) === 0 ? (
                             <span>0 Bags</span>
                         ) : (
-                            <AnimatedNumber value={productionQcSummary.productionQcPassedBags} suffix=" Bags" />
+                            <AnimatedNumber value={Number(productionQcSummary.productionQcPassedBags || 0)} suffix=" Bags" />
                         )}
                     </div>
                     <div className="text-[11px] text-text-muted font-medium">
@@ -926,8 +910,6 @@ export default function DashboardPage() {
                     <div className="text-[10px] text-text-muted font-mono pt-1 border-t border-border/40 space-y-0.5">
                         <div>Output for {activeDateRange.displayLabel}</div>
                         <div className="text-[10px] text-text-muted/90">
-                            Produced <span className="font-bold text-text-main">{Number(productionQcSummary.producedBagsInRange || 0).toLocaleString('en-IN')}</span>
-                            {' - '}
                             <span
                                 title="Current pending QC quantity across all Work Orders (not limited by the selected date range)."
                                 onClick={(e) => e.stopPropagation()}
